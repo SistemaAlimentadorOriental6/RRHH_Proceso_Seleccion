@@ -7,7 +7,7 @@
     File02Icon,
     Shield01Icon
   } from '@hugeicons/core-free-icons';
-  import type { DatosCandidatoEscenario } from '../modelos/flujoValidacion';
+  import type { DatosCandidatoEscenario } from '../contratos/modelosFlujo';
 
   interface Propiedades {
     abierto: boolean;

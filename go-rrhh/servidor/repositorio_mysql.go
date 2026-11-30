@@ -4,11 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"go-rrhh/agentes"
@@ -19,9 +17,8 @@ import (
 
 const (
 	plazoLecturaBase = 30 * time.Second
-	// vigenciaOfertasBase es cuánto se reutiliza la lista de vacantes leída de la base: cada petición de
-	// candidatos la necesita y es un agregado sobre todas las postulaciones.
-	vigenciaOfertasBase = 3 * time.Second
+	// vigenciaOfertasBase se mantiene en 0 tras eliminar la caché ciega de 3 s en lectura MySQL.
+	vigenciaOfertasBase time.Duration = 0
 )
 
 // LectorBase es lo que la API lee de la base de datos (lo implementa almacen.Almacen).
@@ -42,20 +39,12 @@ type Base interface {
 	historialBase
 }
 
-// RepositorioMySQL sirve las vacantes y sus candidatos desde la base de datos, con la misma forma
-// de respuesta que RepositorioDisco. El ranking de IA y los registros de aptos siguen en archivos
-// hasta que se migren (se heredan de RepositorioDisco).
-//
-// El id de una vacante es el nombre que tenía su carpeta (el título sin caracteres inválidos),
-// para que las rutas y enlaces de siempre sigan funcionando.
+// RepositorioMySQL sirve las vacantes, candidatos, trabajos y ranking directamente desde MySQL
+// sin caché ciega de 3 s, delegando en disco únicamente las lecturas heredadas sin soporte BD.
 type RepositorioMySQL struct {
 	*RepositorioDisco
 	base      LectorBase
 	descargas string
-
-	muOfertas sync.Mutex
-	ofertasEn time.Time
-	cacheOf   []ofertaLeida
 }
 
 // lectorSinTexto lo implementa almacen.Almacen: lee a los candidatos sin el texto de cada perfil.
@@ -63,27 +52,21 @@ type lectorSinTexto interface {
 	CandidatosDeOfertaSinTexto(ctx context.Context, idComputrabajo string) ([]modelos.Candidato, error)
 }
 
-// NuevoRepositorioMySQL crea el repositorio; disco aporta lo que aún vive en archivos.
+// NuevoRepositorioMySQL crea el repositorio respaldado por MySQL.
 func NuevoRepositorioMySQL(disco *RepositorioDisco, base LectorBase, descargas string) *RepositorioMySQL {
 	return &RepositorioMySQL{RepositorioDisco: disco, base: base, descargas: descargas}
 }
 
-// ofertaLeida es una vacante con la clave con la que se buscan sus candidatos en la base. slugBase es
-// el slug sin distinguir, que guardan los enlaces de antes.
 type ofertaLeida struct {
 	ResumenOferta
 	clave, slugBase string
 }
 
-// distinguirRepetidas da slug e id propios a las vacantes que los comparten: Computrabajo repite el título
-// al publicar otra vez una oferta (o solo cambia mayúsculas), y antes la API mostraba una sola, la de
-// cambios más recientes, así que la pantalla saltaba de una a otra con otros totales. El sufijo sale de
-// la clave de la vacante, así que no cambia entre lecturas.
 func distinguirRepetidas(ofertas []ofertaLeida) {
 	slugs, ids := map[string]int{}, map[string]int{}
 	for _, o := range ofertas {
 		slugs[o.Slug]++
-		ids[strings.ToLower(o.ID)]++ // en Windows las carpetas no distinguen mayúsculas
+		ids[strings.ToLower(o.ID)]++
 	}
 	for i := range ofertas {
 		o := &ofertas[i]
@@ -98,18 +81,9 @@ func distinguirRepetidas(ofertas []ofertaLeida) {
 	}
 }
 
-// ofertas devuelve una copia de la lista de vacantes de la base, reutilizada por unos segundos.
+// ofertas consulta directamente MySQL en cada invocación para evitar lecturas obsoletas.
 func (r *RepositorioMySQL) ofertas() ([]ofertaLeida, error) {
-	r.muOfertas.Lock()
-	defer r.muOfertas.Unlock()
-	if r.cacheOf == nil || time.Since(r.ofertasEn) >= vigenciaOfertasBase {
-		lista, err := r.leerOfertas()
-		if err != nil {
-			return nil, err
-		}
-		r.cacheOf, r.ofertasEn = lista, time.Now()
-	}
-	return append([]ofertaLeida(nil), r.cacheOf...), nil
+	return r.leerOfertas()
 }
 
 func (r *RepositorioMySQL) leerOfertas() ([]ofertaLeida, error) {
@@ -119,7 +93,10 @@ func (r *RepositorioMySQL) leerOfertas() ([]ofertaLeida, error) {
 	if err != nil {
 		return nil, fmt.Errorf("error leyendo las vacantes de la base de datos: %w", err)
 	}
-	_, errRanking := os.Stat(filepath.Join(r.descargas, carpetaAptos, archivoRanking))
+	tieneRanking, err := r.tieneRankingContextual(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("error verificando el ranking de IA en la base de datos: %w", err)
+	}
 
 	salida := make([]ofertaLeida, 0, len(lista))
 	for _, o := range lista {
@@ -137,7 +114,7 @@ func (r *RepositorioMySQL) leerOfertas() ([]ofertaLeida, error) {
 				TotalNoAptos:    o.Total - o.Aptos,
 				TotalPendientes: o.Pendientes,
 				TotalSemilleros: o.Semilleros,
-				TieneRankingIA:  errRanking == nil,
+				TieneRankingIA:  tieneRanking,
 				ActualizadoEn:   o.ActualizadoEn,
 			},
 		})
@@ -150,6 +127,20 @@ func (r *RepositorioMySQL) leerOfertas() ([]ofertaLeida, error) {
 		return salida[i].clave < salida[j].clave
 	})
 	return salida, nil
+}
+
+func (r *RepositorioMySQL) tieneRankingContextual(ctx context.Context) (bool, error) {
+	if rdb, ok := r.base.(RepositorioRankingDB); ok {
+		return rdb.TieneRankingIAEnBase(ctx)
+	}
+	return r.RepositorioDisco.TieneRankingIA()
+}
+
+// TieneRankingIA consulta en evaluaciones_ia cuando la base implementa RepositorioRankingDB.
+func (r *RepositorioMySQL) TieneRankingIA() (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), plazoLecturaBase)
+	defer cancel()
+	return r.tieneRankingContextual(ctx)
 }
 
 // ListarOfertas lista las vacantes con candidatos vigentes en la base.
@@ -165,8 +156,7 @@ func (r *RepositorioMySQL) ListarOfertas() ([]ResumenOferta, error) {
 	return salida, nil
 }
 
-// ResolverOferta localiza una vacante por slug, por id o por su id de Computrabajo. Un enlace viejo con
-// el slug que comparten varias vacantes lleva a la de datos más recientes.
+// ResolverOferta localiza una vacante por slug, por id o por su id de Computrabajo.
 func (r *RepositorioMySQL) ResolverOferta(slugOID string) (*ResumenOferta, error) {
 	ofertas, err := r.ofertas()
 	if err != nil {
@@ -198,6 +188,19 @@ func (r *RepositorioMySQL) ObtenerCandidatosOfertaSinTexto(idOferta string, filt
 	return r.candidatosOferta(idOferta, filtro, false)
 }
 
+func (r *RepositorioMySQL) resolverClaveOferta(idOferta string) (*ofertaLeida, error) {
+	ofertas, err := r.ofertas()
+	if err != nil {
+		return nil, err
+	}
+	for i := range ofertas {
+		if ofertas[i].ID == idOferta || ofertas[i].clave == idOferta || ofertas[i].Slug == idOferta {
+			return &ofertas[i], nil
+		}
+	}
+	return nil, fmt.Errorf("%w: no hay candidatos guardados para la oferta %q", ErrNoEncontrado, idOferta)
+}
+
 func (r *RepositorioMySQL) candidatosOferta(idOferta string, filtro string, conTexto bool) ([]modelos.Candidato, error) {
 	var soloAptos, soloNoAptos bool
 	switch filtro {
@@ -210,19 +213,9 @@ func (r *RepositorioMySQL) candidatosOferta(idOferta string, filtro string, conT
 		return nil, ErrFiltroInvalid
 	}
 
-	ofertas, err := r.ofertas()
+	elegida, err := r.resolverClaveOferta(idOferta)
 	if err != nil {
 		return nil, err
-	}
-	var elegida *ofertaLeida
-	for i := range ofertas {
-		if ofertas[i].ID == idOferta || ofertas[i].clave == idOferta {
-			elegida = &ofertas[i]
-			break
-		}
-	}
-	if elegida == nil {
-		return nil, fmt.Errorf("%w: no hay candidatos guardados para la oferta %q", ErrNoEncontrado, idOferta)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), plazoLecturaBase)
@@ -243,23 +236,241 @@ func (r *RepositorioMySQL) candidatosOferta(idOferta string, filtro string, conT
 	}
 	filtrados := make([]modelos.Candidato, 0, len(todos))
 	for _, c := range todos {
-		if (soloAptos && c.EsApto) || (soloNoAptos && !c.EsApto) {
+		if (soloAptos && c.EsApto) || (soloNoAptos && !c.EsApto && c.Omision == nil) {
 			filtrados = append(filtrados, c)
 		}
 	}
 	return filtrados, nil
 }
 
-// ObtenerRankingOferta devuelve el ranking restringido a las personas aptas de la vacante,
-// reordenado por puntaje con puestos 1..n dentro de ella.
+// ObtenerRankingIA consulta el ranking global desde MySQL (evaluaciones_ia) cuando está disponible.
+func (r *RepositorioMySQL) ObtenerRankingIA() ([]modelos.CandidatoCalificadoIA, error) {
+	if rdb, ok := r.base.(RepositorioRankingDB); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), plazoLecturaBase)
+		defer cancel()
+		return rdb.RankingIADesdeBase(ctx, "")
+	}
+	return r.RepositorioDisco.ObtenerRankingIA()
+}
+
+// ObtenerRankingOferta devuelve el ranking de la oferta consultando evaluaciones_ia cuando la BD lo soporta.
 func (r *RepositorioMySQL) ObtenerRankingOferta(idOferta string) ([]modelos.CandidatoCalificadoIA, error) {
+	if rdb, ok := r.base.(RepositorioRankingDB); ok {
+		elegida, err := r.resolverClaveOferta(idOferta)
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), plazoLecturaBase)
+		defer cancel()
+		return rdb.RankingIADesdeBase(ctx, elegida.clave)
+	}
 	candidatos, err := r.candidatosOferta(idOferta, "aptos", false)
 	if err != nil {
 		return nil, err
 	}
-	global, err := r.RepositorioDisco.ObtenerRankingIA()
+	global, err := r.ObtenerRankingIA()
 	if err != nil {
 		return nil, err
 	}
 	return rankingDeAptos(candidatos, global), nil
+}
+
+// --- Exposición de operaciones v2 de *almacen.Almacen sobre RepositorioMySQL ---
+
+// CatalogoVacantes expone el catálogo persistido con sus KPIs desde MySQL.
+func (r *RepositorioMySQL) CatalogoVacantes(ctx context.Context, incluirExcluidas bool, origen string) ([]modelos.VacanteCatalogo, error) {
+	db, ok := r.base.(CatalogoVacantesDB)
+	if !ok {
+		return nil, ErrBaseNoDisponible
+	}
+	return db.CatalogoVacantes(ctx, incluirExcluidas, origen)
+}
+
+// ResumenGrupo expone los KPIs consolidados de un grupo de vacantes desde MySQL.
+func (r *RepositorioMySQL) ResumenGrupo(ctx context.Context, slugGrupo, tituloGrupo string, idsMiembros []string) (modelos.GrupoVacantesCatalogo, error) {
+	db, ok := r.base.(CatalogoVacantesDB)
+	if !ok {
+		return modelos.GrupoVacantesCatalogo{}, ErrBaseNoDisponible
+	}
+	return db.ResumenGrupo(ctx, slugGrupo, tituloGrupo, idsMiembros)
+}
+
+// CandidatosDeAlcancePaginados lee una página de candidatos de una vacante o grupo desde MySQL.
+func (r *RepositorioMySQL) CandidatosDeAlcancePaginados(ctx context.Context, idsOfertas []string, alcance modelos.AlcanceCatalogo, consulta modelos.ConsultaCandidatos) (modelos.PaginaCandidatosRespuesta, error) {
+	db, ok := r.base.(LectorCandidatosAlcanceDB)
+	if !ok {
+		return modelos.PaginaCandidatosRespuesta{}, ErrBaseNoDisponible
+	}
+	return db.CandidatosDeAlcancePaginados(ctx, idsOfertas, alcance, consulta)
+}
+
+// CandidatosTransversalesPaginados lista postulaciones transversales paginadas desde MySQL.
+func (r *RepositorioMySQL) CandidatosTransversalesPaginados(ctx context.Context, consulta modelos.ConsultaCandidatos) (modelos.PaginaCandidatosRespuesta, error) {
+	db, ok := r.base.(LectorCandidatosAlcanceDB)
+	if !ok {
+		return modelos.PaginaCandidatosRespuesta{}, ErrBaseNoDisponible
+	}
+	return db.CandidatosTransversalesPaginados(ctx, consulta)
+}
+
+// PostulacionPorIdentificador consulta un candidato por postulacion_id, identidad_estable o slug_unico.
+func (r *RepositorioMySQL) PostulacionPorIdentificador(ctx context.Context, identificador string, incluirCV bool) (*modelos.Candidato, error) {
+	db, ok := r.base.(LectorCandidatosAlcanceDB)
+	if !ok {
+		return nil, ErrBaseNoDisponible
+	}
+	return db.PostulacionPorIdentificador(ctx, identificador, incluirCV)
+}
+
+// SincronizarCatalogoOfertas persiste ofertas y estado de sincronización en MySQL.
+func (r *RepositorioMySQL) SincronizarCatalogoOfertas(ctx context.Context, ofertas []modelos.VacanteCatalogo, marcarAusentesInactivas bool) error {
+	db, ok := r.base.(SincronizadorCatalogoDB)
+	if !ok {
+		return ErrBaseNoDisponible
+	}
+	return db.SincronizarCatalogoOfertas(ctx, ofertas, marcarAusentesInactivas)
+}
+
+// ActualizarConteoOferta actualiza el conteo del portal y su estado para una vacante.
+func (r *RepositorioMySQL) ActualizarConteoOferta(ctx context.Context, idOferta string, total *int, estadoConteo, errorConteo string) error {
+	db, ok := r.base.(SincronizadorCatalogoDB)
+	if !ok {
+		return ErrBaseNoDisponible
+	}
+	return db.ActualizarConteoOferta(ctx, idOferta, total, estadoConteo, errorConteo)
+}
+
+// ValidacionesVigentesDePersona obtiene validaciones vigentes de otra postulación de la misma cédula.
+func (r *RepositorioMySQL) ValidacionesVigentesDePersona(ctx context.Context, cedula, excluirOfertaID string) ([]modelos.ValidacionVigente, error) {
+	db, ok := r.base.(LectorPendientesReintentoDB)
+	if !ok {
+		return nil, ErrBaseNoDisponible
+	}
+	return db.ValidacionesVigentesDePersona(ctx, cedula, excluirOfertaID)
+}
+
+// ConfirmarAusenciasYMarcarVigentes persiste ausencias consecutivas tras un listado completo.
+func (r *RepositorioMySQL) ConfirmarAusenciasYMarcarVigentes(ctx context.Context, oferta modelos.OfertaLaboral, urlsVistas []string) ([]string, error) {
+	db, ok := r.base.(LectorPendientesReintentoDB)
+	if !ok {
+		return nil, ErrBaseNoDisponible
+	}
+	return db.ConfirmarAusenciasYMarcarVigentes(ctx, oferta, urlsVistas)
+}
+
+// RegistrarReintentoTecnico actualiza el backoff o marca datos_revision en una postulación.
+func (r *RepositorioMySQL) RegistrarReintentoTecnico(ctx context.Context, postulacionID, tipoError, mensaje string, ahora time.Time) error {
+	db, ok := r.base.(LectorPendientesReintentoDB)
+	if !ok {
+		return ErrBaseNoDisponible
+	}
+	return db.RegistrarReintentoTecnico(ctx, postulacionID, tipoError, mensaje, ahora)
+}
+
+// PostulacionesParaReintento lista las postulaciones con fallo transitorio cuyo backoff ya venció.
+func (r *RepositorioMySQL) PostulacionesParaReintento(ctx context.Context, idComputrabajo string, ahora time.Time) ([]modelos.Candidato, error) {
+	db, ok := r.base.(LectorPendientesReintentoDB)
+	if !ok {
+		return nil, ErrBaseNoDisponible
+	}
+	return db.PostulacionesParaReintento(ctx, idComputrabajo, ahora)
+}
+
+// RecuperarTrabajosAnalisisInterrumpidos limpia trabajos de análisis que quedaron en curso tras un reinicio.
+func (r *RepositorioMySQL) RecuperarTrabajosAnalisisInterrumpidos(ctx context.Context) (int, error) {
+	db, ok := r.base.(AlmacenTrabajosAnalisisDB)
+	if !ok {
+		return 0, ErrBaseNoDisponible
+	}
+	return db.RecuperarTrabajosAnalisisInterrumpidos(ctx)
+}
+
+// CrearORecuperarTrabajoAnalisis crea o recupera de manera idempotente un job de análisis en MySQL.
+func (r *RepositorioMySQL) CrearORecuperarTrabajoAnalisis(ctx context.Context, oferta modelos.OfertaLaboral, opcionesJSON, claveIdempotencia, solicitadoPor string) (modelos.TrabajoAnalisis, bool, *modelos.TrabajoAnalisis, error) {
+	db, ok := r.base.(AlmacenTrabajosAnalisisDB)
+	if !ok {
+		return modelos.TrabajoAnalisis{}, false, nil, ErrBaseNoDisponible
+	}
+	return db.CrearORecuperarTrabajoAnalisis(ctx, oferta, opcionesJSON, claveIdempotencia, solicitadoPor)
+}
+
+// ActualizarProgresoTrabajoAnalisis guarda el progreso parcial de un job en MySQL.
+func (r *RepositorioMySQL) ActualizarProgresoTrabajoAnalisis(ctx context.Context, trabajoID, progresoJSON string) error {
+	db, ok := r.base.(AlmacenTrabajosAnalisisDB)
+	if !ok {
+		return ErrBaseNoDisponible
+	}
+	return db.ActualizarProgresoTrabajoAnalisis(ctx, trabajoID, progresoJSON)
+}
+
+// ActualizarEstadoTrabajoAnalisis actualiza el estado final y resumen de un job en MySQL.
+func (r *RepositorioMySQL) ActualizarEstadoTrabajoAnalisis(ctx context.Context, trabajoID, estado, resumenJSON, errMsg string) error {
+	db, ok := r.base.(AlmacenTrabajosAnalisisDB)
+	if !ok {
+		return ErrBaseNoDisponible
+	}
+	return db.ActualizarEstadoTrabajoAnalisis(ctx, trabajoID, estado, resumenJSON, errMsg)
+}
+
+// ListarTrabajosAnalisis lista trabajos de análisis persistidos en MySQL.
+func (r *RepositorioMySQL) ListarTrabajosAnalisis(ctx context.Context, estado string, limite int) ([]modelos.TrabajoAnalisis, error) {
+	db, ok := r.base.(AlmacenTrabajosAnalisisDB)
+	if !ok {
+		return nil, ErrBaseNoDisponible
+	}
+	return db.ListarTrabajosAnalisis(ctx, estado, limite)
+}
+
+// ObtenerTrabajoAnalisis consulta un trabajo de análisis por su UUID en MySQL.
+func (r *RepositorioMySQL) ObtenerTrabajoAnalisis(ctx context.Context, trabajoID string) (*modelos.TrabajoAnalisis, error) {
+	db, ok := r.base.(AlmacenTrabajosAnalisisDB)
+	if !ok {
+		return nil, ErrBaseNoDisponible
+	}
+	return db.ObtenerTrabajoAnalisis(ctx, trabajoID)
+}
+
+// SolicitarCancelacionTrabajo solicita la cancelación cooperativa de un job en MySQL.
+func (r *RepositorioMySQL) SolicitarCancelacionTrabajo(ctx context.Context, trabajoID string) (bool, bool, error) {
+	db, ok := r.base.(AlmacenTrabajosAnalisisDB)
+	if !ok {
+		return false, false, ErrBaseNoDisponible
+	}
+	return db.SolicitarCancelacionTrabajo(ctx, trabajoID)
+}
+
+// RegistrarEventoTrabajo persiste un evento SSE en MySQL y retorna su id incremental.
+func (r *RepositorioMySQL) RegistrarEventoTrabajo(ctx context.Context, trabajoID, tipo, datosJSON string) (int64, error) {
+	db, ok := r.base.(AlmacenTrabajosAnalisisDB)
+	if !ok {
+		return 0, ErrBaseNoDisponible
+	}
+	return db.RegistrarEventoTrabajo(ctx, trabajoID, tipo, datosJSON)
+}
+
+// EventosTrabajoDesde lee eventos SSE posteriores a desdeID desde MySQL.
+func (r *RepositorioMySQL) EventosTrabajoDesde(ctx context.Context, trabajoID string, desdeID int64, limite int) ([]modelos.EventoTrabajo, error) {
+	db, ok := r.base.(AlmacenTrabajosAnalisisDB)
+	if !ok {
+		return nil, ErrBaseNoDisponible
+	}
+	return db.EventosTrabajoDesde(ctx, trabajoID, desdeID, limite)
+}
+
+// TieneRankingIAEnBase informa si existe al menos una evaluación de IA vigente en MySQL.
+func (r *RepositorioMySQL) TieneRankingIAEnBase(ctx context.Context) (bool, error) {
+	db, ok := r.base.(RepositorioRankingDB)
+	if !ok {
+		return false, ErrBaseNoDisponible
+	}
+	return db.TieneRankingIAEnBase(ctx)
+}
+
+// RankingIADesdeBase construye el ranking de candidatos aptos desde evaluaciones_ia en MySQL.
+func (r *RepositorioMySQL) RankingIADesdeBase(ctx context.Context, idComputrabajoOpcional string) ([]modelos.CandidatoCalificadoIA, error) {
+	db, ok := r.base.(RepositorioRankingDB)
+	if !ok {
+		return nil, ErrBaseNoDisponible
+	}
+	return db.RankingIADesdeBase(ctx, idComputrabajoOpcional)
 }

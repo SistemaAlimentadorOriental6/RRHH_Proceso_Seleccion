@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,10 +24,11 @@ type sesionesBase interface {
 }
 
 // rutasPublicas son las rutas de /api/ que se atienden sin sesión: el estado del servicio, el
-// propio inicio de sesión y la página que abre el candidato con su token de un solo uso.
+// propio inicio de sesión, la página que abre el candidato con su token de un solo uso y el webhook de Meta
+// (sin sesión: cada aviso va firmado por Meta, o trae el token de verificación).
 func rutaPublica(ruta string) bool {
 	return ruta == "/api/salud" || ruta == "/api/auth/login" || ruta == "/api/auth/logout" || ruta == "/api/auth/yo" ||
-		strings.HasPrefix(ruta, "/api/validar-datos/")
+		strings.HasPrefix(ruta, "/api/validar-datos/") || strings.HasPrefix(ruta, rutaDocumentosCandidato) || ruta == "/api/whatsapp/webhook"
 }
 
 // conSesion exige una sesión válida en toda la API salvo en las rutas públicas. Sin base de datos
@@ -37,12 +39,83 @@ func (c *ControladorRRHH) conSesion(siguiente http.Handler) http.Handler {
 			siguiente.ServeHTTP(w, r)
 			return
 		}
-		if _, ok := c.usuarioDe(r); !ok {
+		u, ok := c.usuarioDe(r)
+		if !ok {
 			ResponderJSON(w, http.StatusUnauthorized, map[string]string{"error": "sesión no iniciada o vencida"})
+			return
+		}
+		// La cuenta de un candidato solo abre sus rutas (rutasDeCandidato); el resto de la API le queda cerrado.
+		if u.Rol == almacen.RolCandidato && !rutasDeCandidato[r.URL.Path] {
+			ResponderJSON(w, http.StatusForbidden, map[string]string{"error": "esta cuenta no tiene acceso a esta función"})
+			return
+		}
+		_, esArea := seccionesDeArea[u.Rol]
+		// Un rol desconocido (o mal escrito en la base) no hereda el acceso de RRHH.
+		desconocido := !esArea && u.Rol != almacen.RolRRHH && u.Rol != almacen.RolCandidato
+		if desconocido || (esArea && !rutaDeArea(u.Rol, r.Method, r.URL.Path)) {
+			ResponderJSON(w, http.StatusForbidden, map[string]string{"error": "esta cuenta no tiene acceso a esta función"})
+			return
+		}
+		// SIES24 y SST solo abren a quien ya completó y aprobó todo el proceso (habilitacion_area.go).
+		if areaConFiltro(u.Rol) && !c.exigirProcesoAprobado(w, r, u.Rol) {
 			return
 		}
 		siguiente.ServeHTTP(w, r)
 	})
+}
+
+// seccionesDeArea son las pruebas de cada persona que abre cada cuenta de área (las de validación personal).
+var seccionesDeArea = map[string][]string{
+	almacen.RolPESV:           {"conocimiento", "tecnica"},
+	almacen.RolFisioterapeuta: {"fisioterapeuta"},
+	almacen.RolSIES24:         nil, // su estudio no es una sección de /validacion: se lee y guarda en rutaPropiaDeArea
+	almacen.RolSST:            nil, // ídem: su validación va en rutaPropiaDeArea
+}
+
+// rutaPropiaDeArea es, por cuenta, el recurso de /api/postulaciones/{id}/... que lee y guarda (GET y PUT) su área.
+var rutaPropiaDeArea = map[string]string{
+	almacen.RolFisioterapeuta: "fisioterapeuta",
+	almacen.RolSIES24:         "estudio-seguridad",
+	almacen.RolSST:            "validacion-sst",
+}
+
+// rutaDeArea son las únicas rutas de la API que abre una cuenta de área (PESV, fisioterapeuta, SIES24 o SST): el listado de validación
+// personal y, de cada persona, su cabecera y las pruebas de su área. Escribe solo el dictamen/valoración de esas pruebas
+// y, la cuenta PESV, el formato de la prueba técnica de conducción.
+func rutaDeArea(rol, metodo, ruta string) bool {
+	secciones := seccionesDeArea[rol]
+	if rol == almacen.RolPESV && ruta == "/api/pruebas-conduccion" {
+		return metodo == http.MethodGet || metodo == http.MethodPost
+	}
+	if resto, ok := strings.CutPrefix(ruta, "/api/postulaciones/"); ok {
+		p := strings.Split(resto, "/")
+		// {id}/valoracion/{prueba} (PESV) y {id}/{recurso propio}: lo que se guarda bajo cada prueba.
+		if (len(p) == 3 && p[1] == "valoracion" && rol == almacen.RolPESV && slices.Contains(secciones, p[2])) ||
+			(len(p) == 2 && rutaPropiaDeArea[rol] != "" && p[1] == rutaPropiaDeArea[rol]) {
+			return metodo == http.MethodGet || metodo == http.MethodPut
+		}
+		// El PDF de soporte: SST solo lo lee por esta ruta (se carga junto con la validación).
+		if len(p) == 3 && rol == almacen.RolSST && p[1] == "validacion-sst" && p[2] == "pdf" {
+			return metodo == http.MethodGet
+		}
+	}
+	if metodo != http.MethodGet {
+		return false
+	}
+	// asistencia/dia lista a todos los citados sin filtro: solo la usa PESV (prueba de conducción). La agenda (solo
+	// lectura) son los días habilitados, sin datos de personas: el calendario de validación la necesita.
+	if (ruta == "/api/citaciones/asistencia/dia" && rol == almacen.RolPESV) ||
+		ruta == "/api/agenda-citaciones" ||
+		ruta == "/api/validacion-personal/conteos" || strings.HasPrefix(ruta, "/api/validacion-personal/semanas/") {
+		return true
+	}
+	// /api/postulaciones/{id}/validacion[/{sección del área}]
+	resto, ok := strings.CutPrefix(ruta, "/api/postulaciones/")
+	partes := strings.Split(resto, "/")
+	if !ok || len(partes) < 2 || partes[1] != "validacion" {
+		return false
+	}
+	return len(partes) == 2 || (len(partes) == 3 && slices.Contains(secciones, partes[2]))
 }
 
 func (c *ControladorRRHH) usuarioDe(r *http.Request) (almacen.Usuario, bool) {
@@ -150,6 +223,10 @@ func (c *ControladorRRHH) ManejarLogin(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&cuerpo); err != nil {
 		ResponderJSON(w, http.StatusBadRequest, map[string]string{"error": "solicitud inválida"})
 		return
+	}
+	// Un candidato entra solo con su cédula: lo escrito en el campo del correo son puros números.
+	if cedula := strings.TrimSpace(cuerpo.Correo); cedula != "" && strings.Trim(cedula, "0123456789") == "" {
+		cuerpo.Correo, cuerpo.Contrasena = almacen.CorreoDeCedula(cedula), cedula
 	}
 	u, token, err := c.sesiones.IniciarSesion(r.Context(), cuerpo.Correo, cuerpo.Contrasena)
 	switch {

@@ -144,7 +144,7 @@ func pestanaRenderizador() context.Context {
 		return renderizador.tab
 	}
 	if renderizador.alloc == nil || renderizador.alloc.Err() != nil {
-		renderizador.alloc, renderizador.cancelAlloc = chromedp.NewExecAllocator(context.Background(), opcionesChrome(true)...)
+		renderizador.alloc, renderizador.cancelAlloc = chromedp.NewExecAllocator(context.Background(), opcionesChrome(true, chromedp.Flag("headless", true))...) // solo dibuja tarjetas: nunca visible
 	}
 	tab, cancelTab := chromedp.NewContext(renderizador.alloc, chromedp.WithErrorf(func(string, ...interface{}) {}))
 	// La primera Run debe usar el contexto de la pestaña tal cual: si recibe uno derivado con plazo,

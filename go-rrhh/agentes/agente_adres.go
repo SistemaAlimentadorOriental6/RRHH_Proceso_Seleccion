@@ -33,9 +33,13 @@ func NuevoAgenteAdres(cfg *configuracion.Configuracion) *AgenteAdres {
 	sinPantalla := runtime.GOOS == "linux" && os.Getenv("DISPLAY") == ""
 	// ADRES sirve la cadena de certificados incompleta; el Linux del servidor no la completa como Windows.
 	// Solo afecta a este agente (consulta pública, sin credenciales).
+	posicion := "-2000,-2000" // fuera de pantalla para no estorbar
+	if chromeVisible() {
+		posicion = "60,60"
+	}
 	opts := opcionesChrome(sinPantalla,
 		chromedp.Flag("ignore-certificate-errors", true),
-		chromedp.Flag("window-position", "-2000,-2000"),
+		chromedp.Flag("window-position", posicion),
 		chromedp.Flag("window-size", "800,600"),
 		chromedp.UserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
 	)
@@ -151,6 +155,8 @@ func (a *AgenteAdres) consultarUnaVez(ctx context.Context, cedulaLimpia string, 
 	taskCtx, cancelTimeout := context.WithTimeout(taskCtx, 75*time.Second)
 	defer cancelTimeout()
 
+	defer registrarMovimiento(ctx, taskCtx, "adres_fin")
+
 	var textoResultado string
 	var urlActual, textoInicial string
 
@@ -176,6 +182,7 @@ func (a *AgenteAdres) consultarUnaVez(ctx context.Context, cedulaLimpia string, 
 
 	// Esperar formulario o cortina de mantenimiento (en vez de dormir 3 s fijos).
 	esperarCondicion(taskCtx, scriptAdresListo, 15*time.Second, 250*time.Millisecond)
+	registrarMovimiento(ctx, taskCtx, "adres_formulario")
 	if err := chromedp.Run(taskCtx,
 		chromedp.Location(&urlActual),
 		chromedp.Text("body", &textoInicial, chromedp.ByQuery),
@@ -199,13 +206,6 @@ func (a *AgenteAdres) consultarUnaVez(ctx context.Context, cedulaLimpia string, 
 	// Obtener lista de targets antes del clic para detectar la nueva pestaña
 	var targetsPre []*target.Info
 	err = chromedp.Run(taskCtx,
-		// Por JS y no por nodos de chromedp: el portal re-renderiza el DOM y los ids de nodo caducan
-		// ("No node with given id found").
-		chromedp.Evaluate(fmt.Sprintf(`(() => {
-			document.getElementById('tipoDoc').value = 'CC';
-			document.getElementById('txtNumDoc').value = %q;
-		})()`, cedulaLimpia), nil),
-		chromedp.Sleep(500*time.Millisecond),
 		chromedp.ActionFunc(func(c context.Context) error {
 			infos, err := target.GetTargets().Do(c)
 			if err == nil {
@@ -213,8 +213,10 @@ func (a *AgenteAdres) consultarUnaVez(ctx context.Context, cedulaLimpia string, 
 			}
 			return nil
 		}),
-		chromedp.Evaluate(`document.getElementById('btnConsultar').click()`, nil),
 	)
+	if err == nil {
+		err = enviarConsultaAdres(taskCtx, cedulaLimpia)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("error al interactuar con formulario ADRES: %w", err)
 	}
@@ -313,6 +315,7 @@ func (a *AgenteAdres) consultarUnaVez(ctx context.Context, cedulaLimpia string, 
 				break
 			}
 		}
+		registrarMovimiento(ctx, newTabCtx, "adres_resultado")
 		if captura != nil && adresRespuestaValida(textoResultado) {
 			*captura = capturarPagina(newTabCtx)
 		}
@@ -350,6 +353,51 @@ func (a *AgenteAdres) consultarUnaVez(ctx context.Context, cedulaLimpia string, 
 	}
 
 	return a.parsearResultado(textoResultado, cedulaLimpia), nil
+}
+
+// enviarConsultaAdres llena el formulario de ADRES vía DOM (resistente a re-render) y pulsa el
+// botón Consultar con un clic real del ratón para conservar isTrusted=true y el gesto de usuario.
+func enviarConsultaAdres(ctx context.Context, cedulaLimpia string) error {
+	var pos struct {
+		Ok bool    `json:"ok"`
+		X  float64 `json:"x"`
+		Y  float64 `json:"y"`
+	}
+	scriptPreparar := fmt.Sprintf(`(() => {
+		const tipo = document.getElementById('tipoDoc');
+		const doc = document.getElementById('txtNumDoc');
+		const btn = document.getElementById('btnConsultar');
+		if (!tipo || !doc || !btn) return { ok: false };
+		tipo.value = 'CC';
+		tipo.dispatchEvent(new Event('change', { bubbles: true }));
+		doc.value = %s;
+		doc.dispatchEvent(new Event('input', { bubbles: true }));
+		doc.dispatchEvent(new Event('change', { bubbles: true }));
+		btn.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+		return { ok: true };
+	})()`, literalJS(cedulaLimpia))
+
+	if err := chromedp.Run(ctx,
+		chromedp.Evaluate(scriptPreparar, &pos),
+		chromedp.Sleep(250*time.Millisecond),
+		chromedp.Evaluate(`(() => {
+			const btn = document.getElementById('btnConsultar');
+			if (!btn) return { ok: false };
+			btn.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' });
+			const r = btn.getBoundingClientRect();
+			return {
+				ok: r.width > 0 && r.height > 0 && r.right >= 0 && r.bottom >= 0,
+				x: r.left + r.width / 2,
+				y: r.top + r.height / 2
+			};
+		})()`, &pos),
+	); err != nil {
+		return err
+	}
+	if !pos.Ok {
+		return fmt.Errorf("no se encontró el botón consultar visible en ADRES")
+	}
+	return chromedp.Run(ctx, chromedp.MouseClickXY(pos.X, pos.Y))
 }
 
 // EstadoAdresNoAfiliado: ADRES respondió que la persona no figura en la BDUA (no tiene EPS).

@@ -32,7 +32,7 @@
     DatosCandidatoEscenario,
     DefinicionNodoValidacion,
     ModoSimulacionNodo
-  } from '../modelos/flujoValidacion';
+  } from '../contratos/modelosFlujo';
 
   interface Propiedades {
     nodo: DefinicionNodoValidacion;
@@ -47,6 +47,8 @@
     alAbrirFotoCandidato: () => void;
     /** Datos reales del backend: se ocultan los controles de simulación por nodo. */
     modoEnVivo?: boolean;
+    /** Acción propia del nodo (por ejemplo, enviar la invitación). Sin ella el nodo solo muestra estado. */
+    accionPrincipal?: { etiqueta: string; deshabilitada: boolean; alPulsar: () => void };
   }
 
   let {
@@ -60,7 +62,8 @@
     alIniciarArrastre,
     alAbrirDetalle,
     alAbrirFotoCandidato,
-    modoEnVivo = false
+    modoEnVivo = false,
+    accionPrincipal
   }: Propiedades = $props();
 
   function obtenerIconoPorClave(clave: string) {
@@ -132,7 +135,7 @@
 <div
   class="tarjeta-nodo-vuesax estado-{nodo.estado}"
   class:nodo-seleccionado={seleccionado}
-  style="transform: translate3d({nodo.posicionX}px, {nodo.posicionY}px, 0);"
+  style="transform: translate3d({nodo.posicionX}px, {nodo.posicionY}px, 0); --orden: {nodo.orden};"
   onpointerdown={(e) => {
     e.stopPropagation();
     alSeleccionar(nodo);
@@ -351,6 +354,22 @@
         <span>Ver captura</span>
       </button>
     </div>
+
+    {#if accionPrincipal}
+      <button
+        type="button"
+        class="btn-accion-principal boton-premium"
+        disabled={accionPrincipal.deshabilitada}
+        onpointerdown={(e) => e.stopPropagation()}
+        onclick={(e) => {
+          e.stopPropagation();
+          accionPrincipal.alPulsar();
+        }}
+      >
+        <HugeiconsIcon icon={WhatsappIcon} size={13} strokeWidth={2.1} />
+        <span>{accionPrincipal.etiqueta}</span>
+      </button>
+    {/if}
   </div>
 
   {#if !modoEnVivo}
@@ -402,7 +421,7 @@
     left: 0;
     width: 282px;
     background-color: #ffffff;
-    border-radius: 26px;
+    border-radius: 22px;
     padding: 16px;
     display: flex;
     flex-direction: column;
@@ -419,6 +438,21 @@
       box-shadow 0.25s ease,
       opacity 0.25s ease;
     z-index: 10;
+    /* Entran uno tras otro siguiendo el orden del flujo. `scale` es independiente del transform que lo posiciona. */
+    animation: nodo-entra 0.5s calc(var(--orden, 1) * 45ms) cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+
+  @keyframes nodo-entra {
+    from {
+      opacity: 0;
+      scale: 0.94;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .tarjeta-nodo-vuesax {
+      animation: none;
+    }
   }
 
   .tarjeta-nodo-vuesax:hover {
@@ -589,8 +623,8 @@
     gap: 4px;
     padding: 3px 9px;
     border-radius: 999px;
-    font-size: 9.5px;
-    font-weight: 600;
+    font-size: 10.5px;
+    font-weight: 700;
     background-color: var(--color-fondo-soft);
     color: var(--color-texto-grey);
     flex-shrink: 0;
@@ -712,14 +746,14 @@
   }
 
   .titulo-nodo {
-    font-size: 13px;
+    font-size: 14px;
     font-weight: 700;
     color: var(--color-texto-dark);
     line-height: 1.25;
   }
 
   .subtitulo-nodo {
-    font-size: 10.5px;
+    font-size: 11.5px;
     font-weight: 500;
     color: var(--color-texto-grey);
     line-height: 1.3;
@@ -747,13 +781,13 @@
   }
 
   .etiqueta-campo {
-    font-size: 9px;
+    font-size: 10px;
     font-weight: 500;
     color: var(--color-texto-grey);
   }
 
   .valor-campo {
-    font-size: 10.5px;
+    font-size: 11.5px;
     font-weight: 700;
     color: var(--color-texto-dark);
     line-height: 1.3;
@@ -907,6 +941,23 @@
     color: var(--color-texto-grey);
   }
 
+  .btn-accion-principal {
+    width: 100%;
+    margin-top: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 8px 12px;
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .btn-accion-principal:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
   .acciones-inspeccion-nodo {
     display: flex;
     align-items: center;
@@ -920,10 +971,10 @@
     justify-content: center;
     gap: 5px;
     padding: 6px 8px;
-    border-radius: 10px;
+    border-radius: 12px;
     background-color: #ffffff;
     color: var(--color-texto-dark);
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 700;
     cursor: pointer;
     box-shadow: 0 2px 8px rgba(44, 62, 80, 0.05);
@@ -937,11 +988,11 @@
   }
 
   .btn-ver-evidencia {
-    padding: 6px 9px;
-    border-radius: 10px;
+    padding: 6px 10px;
+    border-radius: 12px;
     background-color: rgba(var(--vs-primary-raw), 0.12);
     color: var(--color-primario);
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 700;
     cursor: pointer;
     transition: all 0.25s ease;

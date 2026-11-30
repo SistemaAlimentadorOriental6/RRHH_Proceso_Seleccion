@@ -9,6 +9,10 @@ export interface UsuarioAutenticado {
   correoElectronico: string;
   nombreCompleto: string;
   cargo: string;
+  /** 'rrhh' (el equipo), 'candidato' (solo ve la prueba de conocimiento) o 'pesv' (solo pruebas PESV). */
+  rol: string;
+  /** Solo en la cuenta de un candidato. */
+  cedula?: string;
 }
 
 export interface ResultadoAutenticacion {

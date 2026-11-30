@@ -28,15 +28,23 @@ type FuenteCandidatos interface {
 	ExtraerDetalleCandidato(ctx context.Context, c *modelos.Candidato, carpetaCandidato string) error
 }
 
+// FuenteCandidatosIncremental es opcional (ISP): recorre el listado y deja de paginar tras varios
+// candidatos ya conocidos seguidos, para no volver a leer páginas ya vistas.
+type FuenteCandidatosIncremental interface {
+	ObtenerCandidatosStreamIncremental(ctx context.Context, urlCandidatos string, limite int, clavesConocidas map[string]struct{}, alDescubrir func(*modelos.Candidato)) error
+}
+
 // OpcionesAnalisis configura un análisis de una vacante.
 type OpcionesAnalisis struct {
 	Concurrencia int  `json:"concurrencia"`
 	Limite       int  `json:"limite"`   // 0 = todos los postulados
 	Completo     bool `json:"completo"` // true: consulta todo, sin descarte temprano
 	Forzar       bool `json:"forzar"`   // true: reprocesa aunque el candidato ya esté analizado
-	Antecedentes bool `json:"antecedentes"`
-	Sarlaft      bool `json:"sarlaft"`
-	Ofac         bool `json:"ofac"`
+	// Solo: URL de la ficha de una única persona a analizar; el resto de la vacante no se toca.
+	Solo         string `json:"solo"`
+	Antecedentes bool   `json:"antecedentes"`
+	Sarlaft      bool   `json:"sarlaft"`
+	Ofac         bool   `json:"ofac"`
 
 	// SimularSinCedula dice si a esta persona se le trata como si no tuviera cédula aunque la tenga, para
 	// que pase por la rama de contacto y el formulario antes de las consultas (solo personas de prueba).
@@ -68,8 +76,35 @@ type ResumenAnalisis struct {
 	Pendientes         int    `json:"pendientes"` // sin dictamen por una consulta fallida; se reintentan al reanalizar
 	DescartesTempranos int    `json:"descartes_tempranos"`
 	Semilleros         int    `json:"semilleros"` // incluidos en NoAptos
+	Omitidos           int    `json:"omitidos"`   // cédula ya registrada: no se consultó nada
 	ListadoCompleto    bool   `json:"listado_completo"`
 	Carpeta            string `json:"carpeta,omitempty"`
+}
+
+// ErrPersonaYaValidada indica que la postulación ya tiene dictamen y no se vuelve a consultar.
+var ErrPersonaYaValidada = errors.New("esta persona ya fue validada: no se vuelve a consultar ninguna fuente")
+
+// sumar cuenta a un candidato terminado. El omitido no es apto, no apto ni pendiente.
+func (r *ResumenAnalisis) sumar(c *modelos.Candidato) {
+	r.Procesados++
+	if c.Omision != nil {
+		r.Omitidos++
+		return
+	}
+	if c.EsApto {
+		r.Aptos++
+	} else {
+		r.NoAptos++
+	}
+	if c.EvaluacionIdoneidad != nil && c.EvaluacionIdoneidad.Clasificacion == modelos.ClasificacionSemillero {
+		r.Semilleros++
+	}
+	if c.ErrorProceso != "" {
+		r.Errores++
+	}
+	if (c.EvaluacionIdoneidad != nil && c.EvaluacionIdoneidad.VerificacionPendiente) || modelos.EnPausa(c.EstadoProceso) {
+		r.Pendientes++
+	}
 }
 
 // PayloadCandidato es el cuerpo del evento candidato.completo.
@@ -95,9 +130,18 @@ type Analizador struct {
 	semProcu  chan struct{}
 	semOfac   chan struct{}
 
-	ia           EvaluadorIA           // opcional: calificación de la hoja de vida
-	generosIA    sync.Map              // nombre → género decidido por la IA
-	persistencia Persistencia          // opcional: base de datos
+	ia           EvaluadorIA                   // opcional: calificación de la hoja de vida
+	generosIA    sync.Map                      // nombre → género decidido por la IA
+	persistencia Persistencia                  // opcional: base de datos compuesta
+	escritor     EscritorCandidato             // opcional: escritura segregada (ISP)
+	lectorPrev   LectorPreviosVacante          // opcional: lectura de previos (ISP)
+	gestorAus    GestorAusenciasVacante        // opcional: control de ausencias persistentes (ISP)
+	provVals     ProveedorValidacionesPersona  // opcional: reuso cross-vacante (ISP)
+	regReint     RegistradorReintentosTecnicos // opcional: registro de backoff (ISP)
+	regFichas    RegistradorFichasPostulacion  // opcional: registro de fichas adicionales (ISP)
+	polReuso     PoliticaReusoAnalisis
+	polFrescura  PoliticaFrescuraValidacion
+	reloj        func() time.Time
 	oferta       modelos.OfertaLaboral // vacante que se está analizando
 
 	mu  sync.Mutex
@@ -108,6 +152,100 @@ type Analizador struct {
 func (a *Analizador) ConPersistencia(p Persistencia) *Analizador {
 	a.persistencia = p
 	return a
+}
+
+// ConProveedorValidaciones inyecta el proveedor de validaciones vigentes por persona (DIP).
+func (a *Analizador) ConProveedorValidaciones(p ProveedorValidacionesPersona) *Analizador {
+	a.provVals = p
+	return a
+}
+
+// ConGestorAusencias inyecta el gestor de ausencias consecutivas y vigencia (DIP).
+func (a *Analizador) ConGestorAusencias(g GestorAusenciasVacante) *Analizador {
+	a.gestorAus = g
+	return a
+}
+
+// ConRegistradorReintentos inyecta el registrador de reintentos técnicos (DIP).
+func (a *Analizador) ConRegistradorReintentos(r RegistradorReintentosTecnicos) *Analizador {
+	a.regReint = r
+	return a
+}
+
+// ConRegistradorFichas inyecta el registrador de fichas adicionales (DIP).
+func (a *Analizador) ConRegistradorFichas(r RegistradorFichasPostulacion) *Analizador {
+	a.regFichas = r
+	return a
+}
+
+// ConPoliticaFrescura configura las ventanas temporales para reuso cross-vacante.
+func (a *Analizador) ConPoliticaFrescura(p PoliticaFrescuraValidacion) *Analizador {
+	a.polFrescura = p
+	return a
+}
+
+// ConPoliticaReuso configura la política de reuso/backoff de candidatos previos.
+func (a *Analizador) ConPoliticaReuso(p PoliticaReusoAnalisis) *Analizador {
+	a.polReuso = p
+	return a
+}
+
+// ConReloj permite fijar la fuente de tiempo actual (útil en pruebas deterministas).
+func (a *Analizador) ConReloj(fn func() time.Time) *Analizador {
+	a.reloj = fn
+	return a
+}
+
+func (a *Analizador) ahora() time.Time {
+	if a.reloj != nil {
+		return a.reloj().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (a *Analizador) politicaReuso() PoliticaReusoAnalisis {
+	p := a.polReuso
+	if p.MaxReintentos <= 0 {
+		p.MaxReintentos = MaxReintentosTecnicos
+	}
+	return p
+}
+
+func (a *Analizador) politicaFrescura() PoliticaFrescuraValidacion {
+	if a.polFrescura.VentanaPorDefecto <= 0 && len(a.polFrescura.Ventanas) == 0 {
+		return NuevaPoliticaFrescuraValidacion()
+	}
+	return a.polFrescura
+}
+
+func (a *Analizador) escritorCandidato() EscritorCandidato {
+	if a.escritor != nil {
+		return a.escritor
+	}
+	return a.persistencia
+}
+
+func (a *Analizador) lectorPrevios() LectorPreviosVacante {
+	if a.lectorPrev != nil {
+		return a.lectorPrev
+	}
+	return a.persistencia
+}
+
+func (a *Analizador) proveedorValidaciones() ProveedorValidacionesPersona {
+	if a.provVals != nil {
+		return a.provVals
+	}
+	p, _ := a.persistencia.(ProveedorValidacionesPersona)
+	return p
+}
+
+func (a *Analizador) registradorReintentos() RegistradorReintentosTecnicos {
+	if a.regReint != nil {
+		return a.regReint
+	}
+	r, _ := a.persistencia.(RegistradorReintentosTecnicos)
+	return r
 }
 
 // NuevoAnalizador crea los agentes reales (RUNT, SIMIT, ADRES y los informativos pedidos).
@@ -167,7 +305,7 @@ func NuevoAnalizadorConValidadores(cfg *configuracion.Configuracion, fuente Fuen
 		clasif:    agentes.NuevoAgenteClasificador(cfg),
 		val:       v,
 		rep:       rep,
-		semPerfil: make(chan struct{}, 3),
+		semPerfil: make(chan struct{}, 1), // una ficha de Computrabajo a la vez
 		semRunt:   make(chan struct{}, min(opts.Concurrencia, 4)),
 		semSimit:  make(chan struct{}, min(opts.Concurrencia, 3)),
 		semAdres:  make(chan struct{}, 1), // un navegador visible a la vez (captcha)
@@ -369,7 +507,11 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 		}
 	}
 
-	carpetaOferta := filepath.Join(a.cfg.DirectorioDescargas, agentes.LimpiarNombre(oferta.Titulo))
+	baseDescargas := os.TempDir()
+	if a.cfg != nil && a.cfg.DirectorioDescargas != "" {
+		baseDescargas = a.cfg.DirectorioDescargas
+	}
+	carpetaOferta := filepath.Join(baseDescargas, agentes.LimpiarNombre(oferta.Titulo))
 	if err := os.MkdirAll(carpetaOferta, 0o755); err != nil {
 		return a.Resumen(), fmt.Errorf("no se pudo crear la carpeta de la oferta: %w", err)
 	}
@@ -379,9 +521,9 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 	// Con base de datos, lo ya analizado sale de ahí. Si no se puede leer se detiene el análisis en
 	// vez de volver a consultar a todos en silencio (cuesta captchas y tiempo).
 	var previos map[string]*modelos.Candidato
-	if a.persistencia != nil {
+	if lector := a.lectorPrevios(); lector != nil {
 		var err error
-		if previos, err = a.persistencia.CandidatosPrevios(ctx, oferta); err != nil {
+		if previos, err = lector.CandidatosPrevios(ctx, oferta); err != nil {
 			return a.Resumen(), fmt.Errorf("no se pudieron leer los candidatos anteriores de la base de datos: %w", err)
 		}
 	} else {
@@ -389,9 +531,19 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 	}
 	acum := &acumuladorResultados{ruta: rutaResumen}
 	for _, p := range previos {
-		acum.lista = append(acum.lista, p)
+		if p == nil {
+			continue
+		}
+		// Se guarda una copia independiente para evitar carreras si algún previo se reutiliza en paralelo.
+		copia := *p
+		acum.lista = append(acum.lista, &copia)
 	}
 	defer acum.finalizar()
+	// Los previos se buscan por postulación (oi+ims) y no por URL exacta: el cf de la URL cambia con la categoría del listado.
+	previosPorClave := make(map[string]*modelos.Candidato, len(previos))
+	for u, p := range previos {
+		previosPorClave[utilidades.ClaveFicha(u)] = p
+	}
 
 	vistos := make(map[string]bool)
 	var orden []string // las fichas en el orden del listado: de ahí salen los números de las personas
@@ -408,7 +560,7 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 				if ctx.Err() != nil {
 					continue // vaciar la cola sin procesar
 				}
-				a.procesarSeguro(ctx, t.c, t.version, carpetaOferta, acum)
+				a.procesarSeguro(ctx, t.c, t.previoFallido, t.version, carpetaOferta, acum)
 			}
 		}()
 	}
@@ -422,26 +574,58 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 		}
 	}()
 
-	errListado := a.fuente.ObtenerCandidatosStream(ctx, oferta.URLCandidatos, a.opts.Limite, func(c *modelos.Candidato) {
-		if !vistos[c.URLDetalle] {
-			orden = append(orden, c.URLDetalle)
+	// Sin fuente (reanálisis local) se trabaja solo con lo guardado: no se abre el portal.
+	if a.fuente == nil {
+		a.fuente = fuentePersistida{previos: previos}
+	}
+	descubrir := func(c *modelos.Candidato) {
+		if a.opts.Solo != "" && utilidades.ClaveFicha(c.URLDetalle) != utilidades.ClaveFicha(a.opts.Solo) {
+			return
 		}
+		previo, hayPrevio := previosPorClave[utilidades.ClaveFicha(c.URLDetalle)]
+		if hayPrevio {
+			// Con la URL guardada: es la que la base y los retirados reconocen.
+			c.URLDetalle = previo.URLDetalle
+		}
+		if vistos[c.URLDetalle] {
+			return
+		}
+		orden = append(orden, c.URLDetalle)
 		vistos[c.URLDetalle] = true
 		total := a.contar(func(r *ResumenAnalisis) { r.Descubiertos++ }).Descubiertos
-		// Los nuevos pasan por la misma fila, en orden de aparición: con concurrencia 1 se termina a una
-		// persona antes de empezar con la siguiente.
+
 		t := turno{c: c}
-		if previo, ok := previos[c.URLDetalle]; ok {
-			if motivo := a.motivoSinCache(previo); motivo == "" {
+		if hayPrevio {
+			decision := a.politicaReuso().Evaluar(previo, a.opts, a.ahora())
+			switch decision.Accion {
+			case AccionReutilizarCompleto, AccionOmitirPorBackoff:
 				t.previo = previo
-			} else {
+			case AccionReintentarEtapasFallidas:
+				t.previoFallido = previo
+				t.version = versionConservada(previo)
+				fmt.Printf("[cache] %s reintenta solo etapas fallidas (reglas v%d): %s\n", c.Nombre, t.version, decision.Motivo)
+			default:
 				// Quien ya tuvo dictamen se vuelve a evaluar con las reglas de entonces, no con las de hoy.
 				t.version = versionConservada(previo)
-				fmt.Printf("[cache] %s se vuelve a analizar (reglas v%d): %s\n", c.Nombre, t.version, motivo)
+				fmt.Printf("[cache] %s se vuelve a analizar (reglas v%d): %s\n", c.Nombre, t.version, decision.Motivo)
 			}
 		}
+		if t.previo != nil {
+			c.IdentidadEstable = identidadEstableDe(t.previo)
+		} else if t.previoFallido != nil {
+			c.IdentidadEstable = identidadEstableDe(t.previoFallido)
+		} else {
+			asegurarIdentidadEstable(c)
+		}
 		// "cache" avisa a la pantalla que no es una persona nueva: ya tiene resultado y solo se confirma.
-		a.rep.Emitir("candidato.descubierto", map[string]any{"indice": c.Indice, "nombre": c.Nombre, "descubiertos": total, "cache": t.previo != nil})
+		a.rep.Emitir("candidato.descubierto", map[string]any{
+			"identidad_estable": c.IdentidadEstable,
+			"indice":            c.Indice,
+			"nombre":            c.Nombre,
+			"oferta_id":         oferta.ID,
+			"descubiertos":      total,
+			"cache":             t.previo != nil,
+		})
 		destino := cola
 		if t.previo != nil {
 			destino = colaPrevios
@@ -450,7 +634,17 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 		case destino <- t:
 		case <-ctx.Done():
 		}
-	})
+	}
+	var errListado error
+	if inc, ok := a.fuente.(FuenteCandidatosIncremental); ok && !a.opts.Forzar && a.opts.Solo == "" && len(previosPorClave) > 0 {
+		conocidas := make(map[string]struct{}, len(previosPorClave))
+		for k := range previosPorClave {
+			conocidas[k] = struct{}{}
+		}
+		errListado = inc.ObtenerCandidatosStreamIncremental(ctx, oferta.URLCandidatos, a.opts.Limite, conocidas, descubrir)
+	} else {
+		errListado = a.fuente.ObtenerCandidatosStream(ctx, oferta.URLCandidatos, a.opts.Limite, descubrir)
+	}
 	close(cola)
 	close(colaPrevios)
 	wg.Wait()
@@ -462,19 +656,18 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 		errListado = nil
 	}
 	listadoCompleto := errListado == nil && ctx.Err() == nil && !aMedias
-	if listadoCompleto && a.opts.Limite == 0 {
+	if listadoCompleto && a.opts.Limite == 0 && a.opts.Solo == "" {
 		acum.conservarSoloVistos(vistos)
-		if a.persistencia != nil {
-			retirados := ausentesConfirmados(oferta.ID, previos, vistos)
+		if a.persistencia != nil || a.gestorAus != nil {
 			ctxBase, cancel := context.WithTimeout(context.Background(), plazoPersistencia)
-			if err := a.persistencia.MarcarVigentes(ctxBase, oferta, orden, retirados); err != nil {
+			if err := confirmarVigenciaVacante(ctxBase, a.persistencia, a.gestorAus, oferta, orden, previos, vistos, !listadoCompleto); err != nil {
 				fmt.Printf("[!] No se pudo actualizar en la base de datos quiénes siguen postulados: %v\n", err)
 			}
 			cancel()
 		}
 	}
 	res := a.contar(func(r *ResumenAnalisis) { r.ListadoCompleto = listadoCompleto })
-	if listadoCompleto {
+	if listadoCompleto && a.opts.Solo == "" {
 		a.rep.Emitir("listado.completo", map[string]any{"total": res.Descubiertos})
 	}
 	if ctx.Err() != nil {
@@ -487,31 +680,33 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 }
 
 // turno es un candidato en la fila de análisis; previo != nil indica que se reutiliza su análisis anterior.
-// version es la de las reglas que conserva quien se vuelve a analizar (0 = las vigentes).
+// previoFallido != nil indica un reintento parcial donde se preservan etapas ya válidas.
 type turno struct {
-	c       *modelos.Candidato
-	previo  *modelos.Candidato
-	version int
+	c             *modelos.Candidato
+	previo        *modelos.Candidato
+	previoFallido *modelos.Candidato
+	version       int
 }
 
 // reutilizar da por bueno el análisis anterior de un candidato y lo informa como caché.
 func (a *Analizador) reutilizar(ctx context.Context, previo *modelos.Candidato, indice int, acum *acumuladorResultados) {
-	previo.Indice = indice
-	// Un apto guardado antes de la IA (o cuya calificación falló) solo completa ese paso; no se repiten las consultas.
-	if a.evaluarConIA(ctx, previo) {
-		a.guardarIA(previo)
+	if previo == nil {
+		return
 	}
-	acum.agregar(previo)
+	// Copiamos antes de mutar para no competir con la serialización concurrente del acumulador.
+	copia := *previo
+	copia.Indice = indice
+	asegurarIdentidadEstable(&copia)
+	// Un apto guardado antes de la IA (o cuya calificación falló) solo completa ese paso; no se repiten las consultas.
+	if a.evaluarConIA(ctx, &copia) {
+		a.guardarIA(&copia)
+	}
+	acum.agregar(&copia)
 	a.contar(func(r *ResumenAnalisis) {
-		r.Procesados++
 		r.Cache++
-		if previo.EsApto {
-			r.Aptos++
-		} else {
-			r.NoAptos++
-		}
+		r.sumar(&copia)
 	})
-	a.informarCompleto(previo, true)
+	a.informarCompleto(&copia, true)
 }
 
 // cargarPrevios lee el candidatos.json de una corrida anterior, indexado por la URL de la ficha.
@@ -529,66 +724,94 @@ func cargarPrevios(ruta string) map[string]*modelos.Candidato {
 	return previos
 }
 
-// motivoSinCache dice por qué un análisis previo NO se reutiliza (y se rehace al candidato); vacío si se
-// reutiliza. Debe estar terminado, sin errores de consulta, y con las validaciones que ahora se piden.
+// motivoSinCache delega en PoliticaReusoAnalisis para mantener compatibilidad con tests existentes.
 func (a *Analizador) motivoSinCache(c *modelos.Candidato) string {
-	if a.opts.Forzar {
-		return "se pidió forzar el análisis"
-	}
-	// En pausa por un dato que falta: ya está en manos del proceso de solicitud (esperando datos,
-	// reanudándose o en revisión). No se vuelve a leer de Computrabajo en cada análisis; con
-	// forzar=1 sí se reprocesa desde cero.
-	if modelos.EnPausa(c.EstadoProceso) && c.EvaluacionIdoneidad != nil {
+	d := a.politicaReuso().Evaluar(c, a.opts, a.ahora())
+	if d.Accion == AccionReutilizarCompleto || d.Accion == AccionOmitirPorBackoff {
 		return ""
 	}
-	if c.EvaluacionIdoneidad == nil {
-		return "no tiene evaluación guardada"
-	}
-	if c.ErrorProceso != "" {
-		return "quedó pendiente: " + c.ErrorProceso
-	}
-	ev := c.EvaluacionIdoneidad
-	if a.opts.Completo && ev.DescarteTemprano {
-		return "se descartó sin consultar todo y ahora se pide el análisis completo"
-	}
-	// Un descartado con dictamen es definitivo hasta que alguien le dé su segunda oportunidad (Descartados >
-	// Reanalizar, que además filtra a quien podría cambiar). Aunque le falten capturas o cédula —por ejemplo
-	// si los archivos ya no están en disco— no se vuelve a consultar solo en cada análisis ni en cada reinicio.
-	if EsDescartadoFirme(c) {
-		return ""
-	}
-	// Quien se descartó por una regla firme (género, edad...) no llegó a consultar ninguna fuente: no tiene
-	// capturas y, si no trae cédula, tampoco la tendrá. Volver a leerlo no cambia nada, y antes lo hacía en
-	// cada análisis y en cada reinicio.
-	if !ev.DescarteTemprano {
-		// Sin cédula nunca se pudo consultar nada: vale la pena volver a leer el perfil.
-		if len(soloDigitos(c.Cedula)) < 6 {
-			return "no tiene cédula"
-		}
-		// Un análisis anterior a las capturas de pantalla no tiene evidencia que mostrar: se rehace una vez.
-		if len(c.Capturas) == 0 {
-			return "no tiene capturas de pantalla"
-		}
-	}
-	return ""
+	return d.Motivo
 }
 
 func (a *Analizador) cacheValido(c *modelos.Candidato) bool { return a.motivoSinCache(c) == "" }
 
-func (a *Analizador) procesarSeguro(ctx context.Context, c *modelos.Candidato, version int, carpetaOferta string, acum *acumuladorResultados) {
+func (a *Analizador) procesarSeguro(ctx context.Context, c, previoFallido *modelos.Candidato, version int, carpetaOferta string, acum *acumuladorResultados) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.ErrorProceso = fmt.Sprintf("error inesperado: %v", r)
+			c.TipoErrorProceso = modelos.TipoErrorTransitorio
 			c.EsApto = false
 			a.cerrarCandidato(c, carpetaOferta, acum)
 		}
 	}()
-	a.procesar(ctx, c, version, carpetaOferta, acum)
+	a.procesar(ctx, c, previoFallido, version, carpetaOferta, acum)
+}
+
+func copiarEstadoPrevioParaReintento(destino, previo *modelos.Candidato) {
+	if destino == nil || previo == nil {
+		return
+	}
+	if len(soloDigitos(destino.Cedula)) < 6 {
+		destino.Cedula = previo.Cedula
+	}
+	if destino.Genero == "" {
+		destino.Genero = previo.Genero
+	}
+	if destino.Edad == 0 {
+		destino.Edad = previo.Edad
+	}
+	if destino.TextoPerfil == "" {
+		destino.TextoPerfil = previo.TextoPerfil
+	}
+	if destino.URLFoto == "" {
+		destino.URLFoto = previo.URLFoto
+	}
+	if destino.RutaFoto == "" {
+		destino.RutaFoto = previo.RutaFoto
+	}
+	if destino.RutaPDF == "" {
+		destino.RutaPDF = previo.RutaPDF
+	}
+	if destino.RutaCVOriginal == "" {
+		destino.RutaCVOriginal = previo.RutaCVOriginal
+	}
+	if destino.RutaPerfilPDF == "" {
+		destino.RutaPerfilPDF = previo.RutaPerfilPDF
+	}
+	if destino.URLDescargaCV == "" {
+		destino.URLDescargaCV = previo.URLDescargaCV
+	}
+	if len(previo.Capturas) > 0 {
+		destino.Capturas = make(map[string]string, len(previo.Capturas))
+		for k, v := range previo.Capturas {
+			destino.Capturas[k] = v
+		}
+	}
+	destino.PostulacionID = previo.PostulacionID
+	destino.PersonaID = previo.PersonaID
+	destino.ReintentosTecnicos = previo.ReintentosTecnicos
+	destino.ProximoReintentoEn = previo.ProximoReintentoEn
+	if previo.IdentidadEstable != "" {
+		destino.IdentidadEstable = previo.IdentidadEstable
+	}
+	destino.ResultadoReintegro = previo.ResultadoReintegro
+	destino.ResultadoAdres = previo.ResultadoAdres
+	destino.ResultadoRunt = previo.ResultadoRunt
+	destino.ResultadoSimit = previo.ResultadoSimit
+	destino.ResultadoProcuraduria = previo.ResultadoProcuraduria
+	destino.ResultadoSarlaft = previo.ResultadoSarlaft
+	destino.ResultadoOfac = previo.ResultadoOfac
 }
 
 // procesar analiza a un candidato con las reglas de version (0 = las vigentes al empezar).
-func (a *Analizador) procesar(ctx context.Context, c *modelos.Candidato, version int, carpetaOferta string, acum *acumuladorResultados) {
+func (a *Analizador) procesar(ctx context.Context, c, previoFallido *modelos.Candidato, version int, carpetaOferta string, acum *acumuladorResultados) {
+	if previoFallido != nil {
+		copiarEstadoPrevioParaReintento(c, previoFallido)
+	}
 	carpetaCandidato := filepath.Join(carpetaOferta, fmt.Sprintf("%d_%s", c.Indice, agentes.LimpiarNombre(c.Nombre)))
+	if previoFallido != nil {
+		carpetaCandidato = carpetaDe(c, carpetaOferta)
+	}
 	_ = os.MkdirAll(carpetaCandidato, 0o755)
 	c.CarpetaCandidato = carpetaCandidato // aquí dejan sus capturas los agentes
 
@@ -598,38 +821,49 @@ func (a *Analizador) procesar(ctx context.Context, c *modelos.Candidato, version
 			return
 		}
 		c.ErrorProceso = "no se pudieron leer las reglas de idoneidad"
+		c.TipoErrorProceso = modelos.TipoErrorTransitorio
 		a.dejarPendiente(c, carpetaOferta, acum, nil, []string{err.Error()})
 		return
 	}
 	reglas := c.Reglas
 
-	// 1. Perfil de Computrabajo + hoja de vida original
-	a.etapa(c, "perfil", estadoIniciada, "", 0)
-	liberar := adquirirCupo(ctx, a.semPerfil)
-	if liberar == nil {
-		return
+	// 1. Perfil de Computrabajo + hoja de vida original (se reutiliza en reintentos si ya trae cédula).
+	if previoFallido != nil && len(soloDigitos(c.Cedula)) >= 6 {
+		a.etapa(c, "perfil", estadoOK, fmt.Sprintf("Cédula %s · reutilizado", c.Cedula), 0)
+	} else {
+		a.etapa(c, "perfil", estadoIniciada, "", 0)
+		liberar := adquirirCupo(ctx, a.semPerfil)
+		if liberar == nil {
+			return
+		}
+		t0 := time.Now()
+		err := a.fuente.ExtraerDetalleCandidato(ctx, c, carpetaCandidato)
+		liberar()
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			c.ErrorProceso = "no se pudo leer el perfil en Computrabajo"
+			c.TipoErrorProceso = modelos.TipoErrorTransitorio
+			a.etapa(c, "perfil", estadoError, err.Error(), time.Since(t0))
+			a.dejarPendiente(c, carpetaOferta, acum, nil, []string{"no se pudo leer el perfil en Computrabajo: " + err.Error()})
+			return
+		}
+		cv := "sin hoja de vida original"
+		if c.RutaCVOriginal != "" {
+			cv = "hoja de vida descargada"
+		}
+		a.etapa(c, "perfil", estadoOK, fmt.Sprintf("Cédula %s · %s", c.Cedula, cv), time.Since(t0))
 	}
-	t0 := time.Now()
-	err := a.fuente.ExtraerDetalleCandidato(ctx, c, carpetaCandidato)
-	liberar()
-	if ctx.Err() != nil {
-		return
-	}
-	if err != nil {
-		c.ErrorProceso = "no se pudo leer el perfil en Computrabajo"
-		a.etapa(c, "perfil", estadoError, err.Error(), time.Since(t0))
-		a.dejarPendiente(c, carpetaOferta, acum, nil, []string{"no se pudo leer el perfil en Computrabajo: " + err.Error()})
-		return
-	}
-	cv := "sin hoja de vida original"
-	if c.RutaCVOriginal != "" {
-		cv = "hoja de vida descargada"
-	}
-	a.etapa(c, "perfil", estadoOK, fmt.Sprintf("Cédula %s · %s", c.Cedula, cv), time.Since(t0))
 
 	// 2. Género (sale del perfil; no cuesta ninguna consulta externa)
-	genero, origenGenero := a.determinarGenero(ctx, c)
-	c.Genero = genero
+	var genero, origenGenero string
+	if c.Genero == "Hombre" || c.Genero == "Mujer" {
+		genero = c.Genero
+	} else {
+		genero, origenGenero = a.determinarGenero(ctx, c)
+		c.Genero = genero
+	}
 	generoOK := reglas.AceptaGenero(genero)
 	if generoOK {
 		a.etapa(c, "genero", estadoOK, genero+origenGenero, 0)
@@ -643,16 +877,33 @@ func (a *Analizador) procesar(ctx context.Context, c *modelos.Candidato, version
 	// Sin cédula en la ficha ni en la hoja de vida: antes de molestar al candidato se mira si la
 	// misma persona ya se postuló y la dejó. Esa cédula no se da por buena sin comprobar que
 	// ADRES la entrega a alguien con el mismo nombre.
-	verificarIdentidad := false
+	verificarIdentidad := previoFallido != nil && strings.HasPrefix(previoFallido.ErrorProceso, modelos.PrefijoSinConfirmar)
 	if sinCedula && generoOK && !simulada { // la simulada no busca en otras postulaciones: debe pasar por el formulario
 		if cedula := a.cedulaDePostulacionPrevia(c); cedula != "" {
 			c.Cedula, sinCedula, verificarIdentidad = cedula, false, true
 		}
 	}
 
+	// Desde que se conoce la cédula, solo su primera postulación sin dictamen puede seguir.
+	if !sinCedula {
+		omision, err := a.reservarCedula(ctx, c)
+		if err != nil {
+			if ctx.Err() == nil {
+				// No se guarda: sin historial no se sabe si hay un dictamen que se pisaría.
+				a.noGuardado(c, fmt.Errorf("no se pudo comprobar el historial de la cédula; no se consultó ninguna fuente: %w", err))
+			}
+			return
+		}
+		if omision != nil {
+			a.omitir(c, omision, carpetaOferta, acum)
+			return
+		}
+	}
+
 	// La consulta completa no descarta, pero tampoco se le pide la cédula a quien las reglas ya
 	// excluyen: solo se pausa a quien pasaría el género.
 	if a.opts.Completo && !verificarIdentidad && !(sinCedula && generoOK) {
+		a.aplicarValidacionesVigentes(ctx, c)
 		a.analizarCompleto(ctx, c, carpetaOferta, acum)
 		return
 	}
@@ -668,41 +919,172 @@ func (a *Analizador) procesar(ctx context.Context, c *modelos.Candidato, version
 		return
 	}
 
+	if nivel, motivo := a.clasif.ReglasDe(c).NivelEdad(c.Edad); nivel == modelos.NivelDescarte {
+		a.descartar(c, carpetaOferta, acum, nil, motivo)
+		return
+	}
+
+	a.aplicarValidacionesVigentes(ctx, c)
 	a.continuarDesdeCedula(ctx, c, carpetaOferta, acum, verificarIdentidad)
 }
 
-// continuarDesdeCedula aplica las reglas que dependen de la cédula y luego las consultas informativas. Lo que
-// descarta (edad mayor al tope, reintegro no aceptado, SIMIT por encima de $2.000.000) termina el análisis
-// sin gastar más consultas; lo que solo deja para semillero (edad menor a la mínima, EPS, RUNT, SIMIT hasta
-// $2.000.000) no lo detiene: se sigue hasta completar todo. Es el tramo que se reanuda cuando el candidato
-// entrega la cédula que faltaba. verificarIdentidad pide comprobar con ADRES que la cédula es de quien dice el perfil.
+// interrumpido guarda como pendiente lo que las fuentes alcanzaron a responder antes del corte, para no
+// volver a consultarlo; si no respondió ninguna, suelta la reserva para no dejar a la persona bloqueada.
+//
+// shortcut: si el proceso se cae o falla el guardado, lo respondido se pierde; guardar cada respuesta
+// al llegar si eso pasa en la práctica.
+func (a *Analizador) interrumpido(c *modelos.Candidato, carpetaOferta string, acum *acumuladorResultados, hechas map[string]resultadoEtapa, sinConfirmarIdentidad bool) {
+	respondio := false
+	for _, nombre := range []string{"reintegro", "adres", "runt", "simit", "procuraduria", "sarlaft", "ofac"} {
+		respondio = respondio || resultadoValidoParaReuso(c, nombre)
+	}
+	if !respondio {
+		a.liberarCedula(c)
+		return
+	}
+	c.ErrorProceso = modelos.ErrorInterrumpido
+	c.TipoErrorProceso = modelos.TipoErrorTransitorio
+	if sinConfirmarIdentidad {
+		c.ErrorProceso = modelos.PrefijoSinConfirmar + c.ErrorProceso
+	}
+	a.dejarPendiente(c, carpetaOferta, acum, hechas, []string{modelos.ErrorInterrumpido})
+}
+
+// sinRespuestaDeAdres dice si todavía no hubo con qué comparar el nombre con el titular de la cédula.
+func sinRespuestaDeAdres(hechas map[string]resultadoEtapa) bool {
+	estado := hechas["adres"].estado
+	return estado == "" || estado == estadoError
+}
+
+func (a *Analizador) liberarCedula(c *modelos.Candidato) {
+	if a.persistencia == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), plazoPersistencia)
+	defer cancel()
+	if err := a.persistencia.LiberarCedula(ctx, a.oferta, c); err != nil {
+		fmt.Printf("[!] No se pudo liberar la reserva de la cédula de %s: %v\n", c.Nombre, err)
+	}
+}
+
+// reservarCedula pregunta si c puede consultar las fuentes; sin base de datos no hay historial que mirar.
+func (a *Analizador) reservarCedula(ctx context.Context, c *modelos.Candidato) (*modelos.Omision, error) {
+	if a.persistencia == nil || len(soloDigitos(c.Cedula)) < 6 {
+		return nil, nil
+	}
+	ctxBase, cancel := context.WithTimeout(ctx, plazoPersistencia)
+	defer cancel()
+	return a.persistencia.ReservarCedula(ctxBase, a.oferta, c)
+}
+
+// omitir cierra a quien ya está registrado sin consultar nada. Si es la propia postulación original,
+// ya terminada, no se guarda encima de su dictamen.
+//
+func (a *Analizador) omitir(c *modelos.Candidato, omision *modelos.Omision, carpetaOferta string, acum *acumuladorResultados) {
+	c.Omision = omision
+	c.EsApto, c.EvaluacionIdoneidad, c.EvaluacionIA = false, nil, nil
+	c.ErrorProceso, c.TipoErrorProceso, c.EstadoProceso = "", "", ""
+	c.ReintentosTecnicos, c.ProximoReintentoEn = 0, nil
+	c.ResultadoReintegro, c.ResultadoAdres, c.ResultadoRunt, c.ResultadoSimit = nil, nil, nil, nil
+	c.ResultadoProcuraduria, c.ResultadoSarlaft, c.ResultadoOfac = nil, nil, nil
+	c.OrigenReusoValidaciones = nil
+	fmt.Printf("[=] %s no se valida (%s)\n", c.Nombre, omision.Motivo)
+	// Mientras la otra entrada no se guarde no hay nada definitivo: no se graba y se vuelve a preguntar.
+	if omision.Propia || omision.Motivo == modelos.OmisionValidacionEnCurso {
+		asegurarIdentidadEstable(c)
+		a.contar(func(r *ResumenAnalisis) { r.sumar(c) })
+		a.informarCompleto(c, true)
+		return
+	}
+	a.cerrarCandidato(c, carpetaOferta, acum)
+}
+
+// noGuardado informa un candidato que no quedó en la base.
+func (a *Analizador) noGuardado(c *modelos.Candidato, err error) {
+	a.etapa(c, "guardado", estadoError, err.Error(), 0)
+	a.contar(func(r *ResumenAnalisis) {
+		r.Procesados++
+		r.Errores++
+	})
+	a.rep.Emitir("candidato.error_guardado", map[string]any{
+		"identidad_estable": identidadEstableDe(c),
+		"postulacion_id":    c.PostulacionID,
+		"indice":            c.Indice,
+		"nombre":            c.Nombre,
+		"error":             err.Error(),
+	})
+	a.rep.Emitir("resumen", a.Resumen())
+}
+
+// aplicarValidacionesVigentes consulta validaciones vigentes de otra vacante para la misma cédula
+// y las reutiliza si cumplen la PoliticaFrescuraValidacion.
+func (a *Analizador) aplicarValidacionesVigentes(ctx context.Context, c *modelos.Candidato) {
+	prov := a.proveedorValidaciones()
+	if prov == nil || len(soloDigitos(c.Cedula)) < 6 {
+		return
+	}
+	ctxBase, cancel := context.WithTimeout(ctx, plazoPersistencia)
+	defer cancel()
+	vigentes, err := prov.ValidacionesVigentesDePersona(ctxBase, c.Cedula, a.oferta.ID)
+	if err != nil {
+		fmt.Printf("[!] No se pudieron consultar validaciones vigentes de %s: %v\n", c.Nombre, err)
+		return
+	}
+	reusadas := a.politicaFrescura().AplicarValidaciones(c, vigentes, a.ahora())
+	if reusadas > 0 {
+		fmt.Printf("[reuso] %s: %d validaciones vigentes reutilizadas de otra vacante\n", c.Nombre, reusadas)
+	}
+}
+
+// continuarDesdeCedula aplica las reglas que dependen de la cédula y luego las consultas informativas.
+// Omite consultar portales externos para etapas que ya tengan un resultado válido reutilizable.
 func (a *Analizador) continuarDesdeCedula(ctx context.Context, c *modelos.Candidato, carpetaOferta string, acum *acumuladorResultados, verificarIdentidad bool) {
 	// La edad es la de la ficha de Computrabajo o la del formulario: se revisa antes de gastar consultas.
 	if nivel, motivo := a.clasif.ReglasDe(c).NivelEdad(c.Edad); nivel == modelos.NivelDescarte {
 		a.descartar(c, carpetaOferta, acum, nil, motivo)
 		return
 	}
-	reintegro, continuar := a.consultarReintegro(ctx, c)
-	if !continuar {
-		return // cancelado
+	var reintegro resultadoEtapa
+	if resultadoValidoParaReuso(c, "reintegro") {
+		estado, cumple, detalle := evaluarEtapaReintegro(c)
+		reintegro = resultadoEtapa{estado: estado, cumple: cumple, detalle: detalle}
+		if a.val.Reintegro != nil || estado == estadoRechazado {
+			a.etapa(c, "reintegro", estado, detalle, 0)
+		}
+	} else {
+		var continuar bool
+		reintegro, continuar = a.consultarReintegro(ctx, c)
+		if !continuar {
+			a.interrumpido(c, carpetaOferta, acum, nil, verificarIdentidad)
+			return // cancelado
+		}
 	}
 	var pendientes []string
+	hayErrorTransitorio := false
+	hayErrorDatosRunt := false
 	switch reintegro.estado {
 	case estadoRechazado:
-		// Ya trabajó aquí y no se aceptan reintegros: se termina con él sin gastar más consultas.
-		c.ErrorProceso = ""
 		a.descartar(c, carpetaOferta, acum, nil, "Reintegro: "+reintegro.detalle)
 		return
 	case estadoError:
-		// No se pudo comprobar: se sigue con las demás reglas (un descarte gana) y, si no, queda pendiente.
 		c.ErrorProceso = "falló la consulta de REINTEGRO"
+		hayErrorTransitorio = true
 		pendientes = append(pendientes, reintegro.detalle)
 	}
 	hechas := make(map[string]resultadoEtapa)
 	for _, e := range a.etapasNucleo() {
-		r, continuar := a.correrEtapa(ctx, c, e)
-		if !continuar {
-			return // cancelado
+		var r resultadoEtapa
+		if resultadoValidoParaReuso(c, e.nombre) {
+			estado, cumple, detalle := e.evaluar(c)
+			a.etapa(c, e.nombre, estado, detalle, 0)
+			r = resultadoEtapa{estado: estado, cumple: cumple, detalle: detalle}
+		} else {
+			var continuar bool
+			r, continuar = a.correrEtapa(ctx, c, e)
+			if !continuar {
+				a.interrumpido(c, carpetaOferta, acum, hechas, verificarIdentidad && sinRespuestaDeAdres(hechas))
+				return // cancelado
+			}
 		}
 		hechas[e.nombre] = r
 		if verificarIdentidad && e.nombre == "adres" && r.estado != estadoError {
@@ -715,24 +1097,42 @@ func (a *Analizador) continuarDesdeCedula(ctx context.Context, c *modelos.Candid
 		case estadoOK, estadoSemillero:
 			// Semillero: no cumple esta regla, pero la búsqueda sigue con las demás.
 		case estadoError:
-			// No hay evidencia ni a favor ni en contra: se sigue con las demás reglas y se deja pendiente.
 			c.ErrorProceso = "falló la consulta de " + strings.ToUpper(e.nombre)
+			if e.nombre == "runt" && EsErrorDatosRunt(c) {
+				hayErrorDatosRunt = true
+			} else {
+				hayErrorTransitorio = true
+			}
 			pendientes = append(pendientes, r.detalle)
 		default:
-			// Descarte: aunque otra consulta haya fallado, el candidato ya no cumple.
-			c.ErrorProceso = ""
 			a.descartar(c, carpetaOferta, acum, hechas, r.detalle)
 			return
 		}
 	}
 	if len(pendientes) > 0 {
+		switch {
+		case hayErrorDatosRunt:
+			c.TipoErrorProceso = modelos.TipoErrorDatosRevision
+			c.EstadoProceso = modelos.EstadoIdentidadEnRevision
+		case hayErrorTransitorio:
+			c.TipoErrorProceso = modelos.TipoErrorTransitorio
+		}
+		if verificarIdentidad && sinRespuestaDeAdres(hechas) {
+			c.ErrorProceso = modelos.PrefijoSinConfirmar + c.ErrorProceso
+		}
 		a.dejarPendiente(c, carpetaOferta, acum, hechas, pendientes)
 		return
 	}
 
+	c.ErrorProceso = ""
+	c.TipoErrorProceso = ""
+	c.ReintentosTecnicos = 0
+	c.ProximoReintentoEn = nil
+
 	// Reclutado o semillero: las consultas informativas, que pueden descartarlo por incidentes.
-	a.correrParalelo(ctx, c, a.etapasInformativas())
+	a.correrEtapasReusablesParalelo(ctx, c, a.etapasInformativas())
 	if ctx.Err() != nil {
+		a.interrumpido(c, carpetaOferta, acum, hechas, false)
 		return
 	}
 	a.clasif.Evaluar(c)
@@ -742,44 +1142,94 @@ func (a *Analizador) continuarDesdeCedula(ctx context.Context, c *modelos.Candid
 
 // analizarCompleto consulta todas las fuentes en paralelo aunque el candidato ya esté descartado.
 func (a *Analizador) analizarCompleto(ctx context.Context, c *modelos.Candidato, carpetaOferta string, acum *acumuladorResultados) {
-	reintegro, continuar := a.consultarReintegro(ctx, c)
-	if !continuar {
-		return
+	var reintegro resultadoEtapa
+	if resultadoValidoParaReuso(c, "reintegro") {
+		estado, cumple, detalle := evaluarEtapaReintegro(c)
+		reintegro = resultadoEtapa{estado: estado, cumple: cumple, detalle: detalle}
+		if a.val.Reintegro != nil || estado == estadoRechazado {
+			a.etapa(c, "reintegro", estado, detalle, 0)
+		}
+	} else {
+		var continuar bool
+		reintegro, continuar = a.consultarReintegro(ctx, c)
+		if !continuar {
+			a.interrumpido(c, carpetaOferta, acum, nil, false)
+			return
+		}
 	}
 	todas := append(a.etapasNucleo(), a.etapasInformativas()...)
-	a.correrParalelo(ctx, c, todas)
+	a.correrEtapasReusablesParalelo(ctx, c, todas)
 	if ctx.Err() != nil {
+		a.interrumpido(c, carpetaOferta, acum, nil, false)
 		return
 	}
+	hayErrorTransitorio := false
+	hayErrorDatosRunt := false
 	if reintegro.estado == estadoError {
 		c.ErrorProceso = "falló la consulta de REINTEGRO"
+		hayErrorTransitorio = true
 	}
 	for _, e := range a.etapasNucleo() {
 		if estado, _, _ := e.evaluar(c); estado == estadoError {
 			c.ErrorProceso = "falló la consulta de " + strings.ToUpper(e.nombre)
+			if e.nombre == "runt" && EsErrorDatosRunt(c) {
+				hayErrorDatosRunt = true
+			} else {
+				hayErrorTransitorio = true
+			}
 		}
 	}
 	ev := a.clasif.Evaluar(c) // también descarta por reintegro, edad, incidentes y SIMIT
 	switch {
 	case ev.Clasificacion == modelos.ClasificacionDescartado:
-		c.ErrorProceso = "" // hay un descarte firme: reintentar no cambia el resultado
+		c.ErrorProceso = ""
+		c.TipoErrorProceso = ""
+		c.EstadoProceso = ""
+		c.ReintentosTecnicos = 0
+		c.ProximoReintentoEn = nil
 	case c.ErrorProceso != "":
-		// Sin poder comprobarlo todo no hay clasificación: queda pendiente y se reintenta.
+		// Sin poder comprobarlo todo no hay clasificación: queda pendiente.
 		ev.EsApto, c.EsApto = false, false
 		ev.VerificacionPendiente, ev.Clasificacion, ev.Semillero = true, "", nil
+		if hayErrorDatosRunt {
+			c.TipoErrorProceso = modelos.TipoErrorDatosRevision
+			c.EstadoProceso = modelos.EstadoIdentidadEnRevision
+		} else if hayErrorTransitorio {
+			c.TipoErrorProceso = modelos.TipoErrorTransitorio
+		}
+	default:
+		c.ErrorProceso = ""
+		c.TipoErrorProceso = ""
+		c.ReintentosTecnicos = 0
+		c.ProximoReintentoEn = nil
 	}
 	a.evaluarConIA(ctx, c)
 	a.cerrarCandidato(c, carpetaOferta, acum)
+}
+
+func (a *Analizador) correrEtapasReusablesParalelo(ctx context.Context, c *modelos.Candidato, etapas []etapa) {
+	var pendientes []etapa
+	for _, e := range etapas {
+		if resultadoValidoParaReuso(c, e.nombre) {
+			estado, _, detalle := e.evaluar(c)
+			a.etapa(c, e.nombre, estado, detalle, 0)
+			continue
+		}
+		pendientes = append(pendientes, e)
+	}
+	if len(pendientes) > 0 {
+		a.correrParalelo(ctx, c, pendientes)
+	}
 }
 
 func (a *Analizador) correrParalelo(ctx context.Context, c *modelos.Candidato, etapas []etapa) {
 	var wg sync.WaitGroup
 	for _, e := range etapas {
 		wg.Add(1)
-		go func() {
+		go func(et etapa) {
 			defer wg.Done()
-			a.correrEtapa(ctx, c, e)
-		}()
+			a.correrEtapa(ctx, c, et)
+		}(e)
 	}
 	wg.Wait()
 }
@@ -795,7 +1245,7 @@ func (a *Analizador) correrEtapa(ctx context.Context, c *modelos.Candidato, e et
 		defer liberar()
 	}
 
-	// Una falla técnica (captcha mal leído, portal lento) se reintenta una vez antes de darse por vencida.
+	// Una falla técnica transitoria (captcha mal leído, portal lento) se reintenta una vez.
 	intentos := 1
 	if e.esNucleo {
 		intentos = 2
@@ -812,7 +1262,7 @@ func (a *Analizador) correrEtapa(ctx context.Context, c *modelos.Candidato, e et
 		if errValidar != nil {
 			estado, cumple, detalle = estadoError, false, fmt.Sprintf("Error en la consulta: %v", errValidar)
 		}
-		if estado != estadoError || intento == intentos {
+		if estado != estadoError || intento == intentos || (e.nombre == "runt" && EsErrorDatosRunt(c)) {
 			break
 		}
 		a.etapa(c, e.nombre, estadoReintento, detalle, time.Since(t0))
@@ -829,12 +1279,17 @@ func (a *Analizador) correrEtapa(ctx context.Context, c *modelos.Candidato, e et
 // descartar cierra al candidato como NO APTO sin consultar lo que falta. hechas son las etapas
 // que sí alcanzaron a correr; motivo es la razón del descarte.
 func (a *Analizador) descartar(c *modelos.Candidato, carpetaOferta string, acum *acumuladorResultados, hechas map[string]resultadoEtapa, motivo string) {
+	c.ErrorProceso = ""
+	c.TipoErrorProceso = ""
+	c.EstadoProceso = ""
+	c.ReintentosTecnicos = 0
+	c.ProximoReintentoEn = nil
 	a.contar(func(r *ResumenAnalisis) { r.DescartesTempranos++ })
 	a.cerrarSinAptitud(c, carpetaOferta, acum, hechas, []string{motivo}, false)
 }
 
 // dejarPendiente cierra al candidato sin dictamen: alguna consulta falló y no se pudo comprobar la
-// regla. No se rechaza; el siguiente análisis lo reintenta solo (ErrorProceso).
+// regla. No se rechaza; si el error es transitorio queda con backoff en MySQL.
 func (a *Analizador) dejarPendiente(c *modelos.Candidato, carpetaOferta string, acum *acumuladorResultados, hechas map[string]resultadoEtapa, pendientes []string) {
 	motivos := make([]string, len(pendientes))
 	for i, p := range pendientes {
@@ -895,10 +1350,8 @@ func (a *Analizador) cerrarSinAptitud(c *modelos.Candidato, carpetaOferta string
 	a.cerrarCandidato(c, carpetaOferta, acum)
 }
 
-// cerrarCandidato actualiza los totales, informa el resultado y luego lo persiste. El resultado sale
-// antes de guardar: con la base lenta o ocupada la pantalla lo mostraba segundos después de tenerlo. Si
-// el guardado falla llega como etapa "guardado" en error; si funciona, "candidato.guardado" trae el id
-// de la postulación (la pantalla lo necesita para la rama de contacto).
+// cerrarCandidato persiste primero en la base (y la calificación IA si aplica) antes de emitir
+// candidato.completo con postulacion_id e identidad_estable; si MySQL falla emite candidato.error_guardado.
 func (a *Analizador) cerrarCandidato(c *modelos.Candidato, carpetaOferta string, acum *acumuladorResultados) {
 	if c.EvaluacionIdoneidad != nil {
 		c.EsApto = c.EvaluacionIdoneidad.EsApto
@@ -906,26 +1359,6 @@ func (a *Analizador) cerrarCandidato(c *modelos.Candidato, carpetaOferta string,
 			c.EvaluacionIdoneidad.ReglaVersion = c.Reglas.Version // se guarda y se muestra con su dictamen
 		}
 	}
-	acum.agregar(c)
-	a.contar(func(r *ResumenAnalisis) {
-		r.Procesados++
-		if c.EsApto {
-			r.Aptos++
-		} else {
-			r.NoAptos++
-		}
-		if c.EvaluacionIdoneidad != nil && c.EvaluacionIdoneidad.Clasificacion == modelos.ClasificacionSemillero {
-			r.Semilleros++
-		}
-		if c.ErrorProceso != "" {
-			r.Errores++
-		}
-		if c.EvaluacionIdoneidad != nil && c.EvaluacionIdoneidad.VerificacionPendiente {
-			r.Pendientes++
-		}
-	})
-	a.informarCompleto(c, false)
-
 	if c.EsApto && a.cfg != nil {
 		if err := a.clasif.GuardarCandidatoApto(c, carpetaOferta); err != nil {
 			a.etapa(c, "guardado", estadoError, "no se pudo guardar en candidatos_aptos: "+err.Error(), 0)
@@ -934,23 +1367,85 @@ func (a *Analizador) cerrarCandidato(c *modelos.Candidato, carpetaOferta string,
 			a.etapa(c, "guardado", estadoError, "no se pudo guardar en el consolidado: "+err.Error(), 0)
 		}
 	}
-	if err := guardarEnBase(a.persistencia, a.oferta, c); err != nil {
-		a.etapa(c, "guardado", estadoError, "no se pudo guardar en la base de datos: "+err.Error(), 0)
-	} else if c.PostulacionID != "" {
-		a.rep.Emitir("candidato.guardado", map[string]any{"indice": c.Indice, "nombre": c.Nombre, "postulacion_id": c.PostulacionID})
+
+	if err := guardarEnBase(a.escritorCandidato(), a.oferta, c); err != nil {
+		if reg := a.registradorReintentos(); reg != nil && c.PostulacionID != "" && (c.ErrorProceso != "" || c.TipoErrorProceso != "") {
+			tipoErr := c.TipoErrorProceso
+			if tipoErr == "" {
+				tipoErr = modelos.TipoErrorTransitorio
+			}
+			ctxReg, cancelReg := context.WithTimeout(context.Background(), plazoPersistencia)
+			_ = reg.RegistrarReintentoTecnico(ctxReg, c.PostulacionID, tipoErr, c.ErrorProceso, a.ahora())
+			cancelReg()
+		}
+		a.noGuardado(c, fmt.Errorf("no se pudo guardar en la base de datos: %w", err))
+		return
 	}
+
+	asegurarIdentidadEstable(c)
 	a.guardarIA(c)
+
+	acum.agregar(c)
+	a.contar(func(r *ResumenAnalisis) { r.sumar(c) })
+	if c.PostulacionID != "" {
+		a.rep.Emitir("candidato.guardado", map[string]any{
+			"identidad_estable": c.IdentidadEstable,
+			"indice":            c.Indice,
+			"nombre":            c.Nombre,
+			"postulacion_id":    c.PostulacionID,
+		})
+	}
+	a.informarCompleto(c, false)
+}
+
+func identidadEstableDe(c *modelos.Candidato) string {
+	if c == nil {
+		return ""
+	}
+	if c.PostulacionID != "" {
+		return "post:" + c.PostulacionID
+	}
+	if c.IdentidadEstable != "" {
+		return c.IdentidadEstable
+	}
+	if h := utilidades.HashClaveFicha(c.URLDetalle); h != "" {
+		return "ficha:" + h
+	}
+	return fmt.Sprintf("indice:%d", c.Indice)
+}
+
+func asegurarIdentidadEstable(c *modelos.Candidato) {
+	if c == nil {
+		return
+	}
+	if c.PostulacionID != "" {
+		c.IdentidadEstable = "post:" + c.PostulacionID
+		return
+	}
+	if c.IdentidadEstable == "" {
+		c.IdentidadEstable = identidadEstableDe(c)
+	}
 }
 
 func (a *Analizador) informarCompleto(c *modelos.Candidato, cache bool) {
 	copia := *c
-	copia.TextoPerfil = "" // pesa miles de caracteres y ya está en /api/vacantes/{slug}/candidatos
+	asegurarIdentidadEstable(&copia)
+	copia.TextoPerfil = "" // pesa miles de caracteres y ya está en /api/v2/.../candidatos
 	a.rep.Emitir("candidato.completo", PayloadCandidato{Candidato: copia, Cache: cache})
 	a.rep.Emitir("resumen", a.Resumen())
 }
 
 func (a *Analizador) etapa(c *modelos.Candidato, nombre, estado, detalle string, d time.Duration) {
-	datos := map[string]any{"indice": c.Indice, "nombre": c.Nombre, "etapa": nombre, "estado": estado}
+	datos := map[string]any{
+		"identidad_estable": identidadEstableDe(c),
+		"indice":            c.Indice,
+		"nombre":            c.Nombre,
+		"etapa":             nombre,
+		"estado":            estado,
+	}
+	if c.PostulacionID != "" {
+		datos["postulacion_id"] = c.PostulacionID
+	}
 	if detalle != "" {
 		datos["detalle"] = detalle
 	}

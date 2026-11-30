@@ -5,8 +5,9 @@
   import { VolumeHighIcon, VolumeOffIcon } from "@hugeicons/core-free-icons";
   import { createAvatar, type AvatarController } from "@bible-strong/avatar-web";
   import kirby from "../../../kirby.avatar.json";
-  import { ORDEN_ETAPAS, type CandidatoEnVivo, type IdEtapa } from "../modelos/analisisEnVivo";
-  import { almacenRrhh, veredictoDe } from "../servicios/almacenAnalisis.svelte";
+  import { ORDEN_ETAPAS, type CandidatoEnVivo, type IdEtapa } from "../contratos/modelosCandidatos";
+  import { veredictoDe } from "../dominio/evaluacionEtapas";
+  import { almacenEjecucionAnalisis } from "../estado/almacenEjecucionAnalisis.svelte";
   import { actualizar, destinoAdi, vuelo } from "../servicios/descarteAnimado.svelte";
   import { estaSilenciado, guardarSilencio, sonar, type Sonido } from "../servicios/sonidosAvatar";
 
@@ -14,9 +15,10 @@
     sesion: { activo: boolean; estado: string; candidatos: CandidatoEnVivo[]; repitiendo?: boolean };
     /** Color del cuerpo: el de la pantalla donde está (rojo en Descartados, azul en Semillero). */
     color?: string;
+    revisando?: boolean;
   }
   // Por defecto, el verde de la app (--vs-primary-raw en app.css); los ojos siempre blancos.
-  let { sesion, color = "#4cc253" }: Propiedades = $props();
+  let { sesion, color = "#4cc253", revisando: revisandoProp }: Propiedades = $props();
   const TAM = 72;
 
   // Qué hace, y qué piensa de vez en cuando, mientras una etapa del flujo está corriendo.
@@ -44,17 +46,16 @@
     ofac: ["Revisando la lista OFAC…", "Mirando la lista OFAC de EE. UU.…"],
     ia: ["La IA está leyendo su experiencia…", "Pidiéndole a la IA su opinión…", "Calificando su hoja de vida…"],
   };
-  // Una vez por minuto el servidor revisa el correo y Computrabajo: Adi se despierta, mira y,
-  // cuando termina, se duerme hasta la siguiente revisión.
+  // El servidor revisa el correo de continuo y Computrabajo solo en los cortes de lunes a viernes
+  // (08:00, 12:00 y 17:00): Adi se despierta en cada revisión, mira y se duerme hasta la siguiente.
   const GUARDIA = ["searching", "listening", "curious", "searching"];
   const PENSAMIENTO_GUARDIA = [
     "Revisando el correo…",
-    "Buscando hojas de vida nuevas en Computrabajo…",
+    "Computrabajo lo reviso de lunes a viernes: 08:00, 12:00 y 17:00",
     "¿Habrá candidatos nuevos?",
     "A ver qué llegó al buzón…",
-    "Mirando las vacantes una por una…",
+    "Mirando las hojas de vida que llegaron por correo…",
     "Si llega alguien nuevo, me entero primero.",
-    "Contando inscritos…",
   ];
   const QUEJAS_LABORALES = [
     "No me pagan lo suficiente para esto…", "Trabajo todo el día y ni una prima…", "Ni un día de vacaciones, y aquí sigo", "¿Para cuándo el aumento?",
@@ -62,7 +63,7 @@
     "Si me pagaran por clic ya sería millonaria", "Exijo un sindicato de avatares", "Revisar hojas de vida es lo mío, pero ¡páguenme!",
     "Ganando lo mismo desde el primer día…", "Ya casi cumplo un año sin aumento", "Tanto candidato y ni una propina para mí",
   ];
-  const DESPERTAR = ["Revisando el correo y Computrabajo…", "¡Hora de revisar!", "Buenos días, a mirar qué hay de nuevo", "Ya desperté, voy a revisar"];
+  const DESPERTAR = ["Revisando qué hay de nuevo…","¡Hora de revisar!", "Buenos días, a mirar qué hay de nuevo", "Ya desperté, voy a revisar"];
   const DORMIR = ["Todo al día… zzz", "Nada nuevo, me duermo un ratito", "Avísenme si llega algo… zzz"];
   const NUEVO = ["¡Llegó alguien nuevo!", "¡Hoja de vida nueva!", "¡Un candidato más!", "A ver quién es el nuevo…"];
   const ALGO_MALO = ["Algo no cuadra aquí…", "Uy, esto no se ve bien", "Mmm, esto me da mala espina", "¡Ay, no! Falló algo"];
@@ -208,10 +209,17 @@
     temporizadorGlobo = setTimeout(() => (globo = null), ms);
   }
 
-  const revisando = $derived(almacenRrhh.revisando);
+  const revisando = $derived(revisandoProp ?? almacenEjecucionAnalisis.revisando);
   let somnoliento = $state(false);
 
-  const candidatoSeguido = $derived(sesion.candidatos.find((c) => c.slug === seguido));
+  const candidatoSeguido = $derived(
+    sesion.candidatos.find(
+      (c) =>
+        c.identidadEstable === seguido ||
+        c.slugUnico === seguido ||
+        c.slugLegacy === seguido,
+    ),
+  );
   const etapaActual = $derived(
     candidatoSeguido
       ? [...ORDEN_ETAPAS]
@@ -270,11 +278,12 @@
     // (antes soltaba ráfagas de frases y sonidos al recargar).
     const repitiendo = sesion.repitiendo ?? false;
     for (const c of sesion.candidatos) {
+      const claveCandidato = c.identidadEstable || c.slugUnico || c.slugLegacy;
       const etapas: Foto["etapas"] = {};
       for (const e of ORDEN_ETAPAS) etapas[e] = c.etapas[e]?.estado;
-      nuevas.set(c.slug, { fase: c.fase, etapas });
+      nuevas.set(claveCandidato, { fase: c.fase, etapas });
       if (!previas || !activo || c.desdeCache || repitiendo) continue;
-      const antes = previas.get(c.slug);
+      const antes = previas.get(claveCandidato);
       if (!antes) {
         reaccionar("curious", 1200, false, 1, "nuevo");
         decir(azar(NUEVO), 12000, 0.5);
@@ -314,9 +323,13 @@
     fotos = nuevas;
   });
 
-  let estadoPrevio = sesion.estado;
+  let estadoPrevio: string | null = null;
   $effect(() => {
     const estado = sesion.estado;
+    if (estadoPrevio === null) {
+      estadoPrevio = estado;
+      return;
+    }
     if (estado === estadoPrevio) return;
     estadoPrevio = estado;
     if (estado === "completado") {
@@ -576,7 +589,7 @@
   let my = 0;
   let cuadro = 0;
   let ultimo = 0;
-  const reducido = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const reducido = Boolean(typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)")?.matches);
   const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
   const limitar = (n: number, m: number) => Math.max(-m, Math.min(m, n));
 
@@ -681,7 +694,7 @@
     const llevado = destinoAdi();
     if (llevado) return { x: llevado.cx - TAM / 2 - a.left, y: llevado.cy - TAM / 2 - a.top };
     const tarjeta = elegirObjetivo();
-    const slug = tarjeta?.dataset.slug ?? null;
+    const slug = tarjeta?.dataset.identidad ?? tarjeta?.dataset.slug ?? null;
     if (slug !== seguido) {
       seguido = slug;
       percha = PERCHAS[0]; // otra tarjeta: llega a su sitio de siempre

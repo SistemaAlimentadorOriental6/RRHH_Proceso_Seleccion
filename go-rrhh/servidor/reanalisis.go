@@ -44,7 +44,7 @@ type respuestaReanalisis struct {
 // ManejarReanalizarDescartados da una segunda oportunidad a los descartados con los parámetros vigentes
 // (POST /api/descartados/reanalizar). Solo reanaliza a quien podría cambiar de resultado: quien sigue
 // descartado por lo que ya se sabe de él (edad, género, reintegro, SIMIT, incidentes) no gasta consultas.
-// Con ?simular=1 solo devuelve el resumen, sin encolar nada.
+// Con ?simular=1 devuelve el resumen; encolar está cerrado porque una persona validada no se revalida.
 func (c *ControladorRRHH) ManejarReanalizarDescartados(w http.ResponseWriter, r *http.Request) {
 	if c.reanalisis == nil {
 		ResponderJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Reanalizar necesita la base de datos, que no está configurada"})
@@ -71,19 +71,9 @@ func (c *ControladorRRHH) ManejarReanalizarDescartados(w http.ResponseWriter, r 
 	}
 	res := respuestaReanalisis{ResumenSegundaOportunidad: orquestador.SegundaOportunidad(firmes, &reglas)}
 	res.Simulado = r.URL.Query().Get("simular") == "1"
-	if !res.Simulado && len(res.Reanalizar) > 0 {
-		ids := make([]string, len(res.Reanalizar))
-		for i, p := range res.Reanalizar {
-			ids[i] = p.PostulacionID
-		}
-		if res.Encolados, err = c.reanalisis.EncolarReanalisis(r.Context(), ids); err != nil {
-			log.Printf("[!] No se pudo encolar el reanálisis de descartados: %v", err)
-			ResponderJSON(w, http.StatusInternalServerError, map[string]string{"error": "No se pudo poner en cola el reanálisis"})
-			return
-		}
-		log.Printf("[+] Reanálisis con parámetros v%d: %d descartados en cola", reglas.Version, res.Encolados)
-		c.cambios.publicar("reanalisis_encolado") // las demás pantallas abiertas ven la cola nueva
-		c.despertarSegundoPlano()
+	if !res.Simulado {
+		ResponderJSON(w, http.StatusConflict, map[string]string{"error": orquestador.ErrPersonaYaValidada.Error()})
+		return
 	}
 	ResponderJSON(w, http.StatusOK, res)
 }

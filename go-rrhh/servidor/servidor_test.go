@@ -290,7 +290,19 @@ func (o *ofertasFalsas) ContarCandidatosOferta(ctx context.Context, url string) 
 
 func (o *ofertasFalsas) Cerrar() { o.cerrada = true }
 
-func TestVacantesComputrabajoEnVivo(t *testing.T) {
+// leerEnVentana simula la lectura de /Company/Offers que hace el barrido de una ventana programada.
+func leerEnVentana(t *testing.T, ctrl *ControladorRRHH) {
+	t.Helper()
+	politica := ctrl.politica
+	ctrl.ConPoliticaAcceso(politicaPermisivaPrueba{})
+	defer ctrl.ConPoliticaAcceso(politica)
+	if _, err := ctrl.consultarVacantesComputrabajo(context.Background(), true); err != nil {
+		t.Fatalf("lectura de la ventana: %v", err)
+	}
+}
+
+// La pantalla se sirve de lo que leyó la última ventana programada; nunca abre Chrome por su cuenta.
+func TestVacantesComputrabajoDesdeLaVentana(t *testing.T) {
 	cfg, _ := montarDescargas(t)
 	cfg.UsuarioComputrabajo, cfg.ClaveComputrabajo = "u", "p"
 	cfg.OfertasExcluidas = []string{"técnico mecánico"}
@@ -301,23 +313,16 @@ func TestVacantesComputrabajoEnVivo(t *testing.T) {
 	ctrl.numCuentas = 1
 	h := (&ServidorWeb{controlador: ctrl}).rutas()
 
-	// La primera vez se lee en vivo sin conteos (rápido) y los conteos llegan en segundo plano.
-	rr := pedir(h, "GET", "/api/computrabajo/vacantes", nil)
-	if rr.Code != 200 || rr.Header().Get("X-Vacantes-Fuente") != "en-vivo-actualizando" {
-		t.Fatalf("código %d, fuente %q: %s", rr.Code, rr.Header().Get("X-Vacantes-Fuente"), rr.Body.String())
-	}
-	if strings.Contains(rr.Body.String(), `"total_candidatos":37`) {
-		t.Error("la primera respuesta no debe esperar los conteos")
-	}
-	ctrl.refrescos.Wait()
+	leerEnVentana(t, ctrl)
 	if falsa.auths != 1 {
 		t.Errorf("debía autenticar una vez tras la sesión expirada, auths=%d", falsa.auths)
 	}
-	rr = pedir(h, "GET", "/api/computrabajo/vacantes", nil)
-	if rr.Header().Get("X-Vacantes-Fuente") != "cache-reciente" {
-		t.Errorf("tras el refresco debía servirse la lista guardada: %q", rr.Header().Get("X-Vacantes-Fuente"))
-	}
+	lecturas := falsa.listados
 
+	rr := pedir(h, "GET", "/api/computrabajo/vacantes", nil)
+	if rr.Code != 200 || rr.Header().Get("X-Vacantes-Fuente") != "cache-programada" {
+		t.Fatalf("código %d, fuente %q: %s", rr.Code, rr.Header().Get("X-Vacantes-Fuente"), rr.Body.String())
+	}
 	var vacantes []VacanteComputrabajo
 	if err := json.Unmarshal(rr.Body.Bytes(), &vacantes); err != nil || len(vacantes) != 2 {
 		t.Fatalf("respuesta inesperada: %s", rr.Body.String())
@@ -343,14 +348,14 @@ func TestVacantesComputrabajoEnVivo(t *testing.T) {
 	if b.TotalCandidatos != nil || b.ErrorConteo == "" {
 		t.Errorf("conteo fallido debe ser null con error_conteo: %+v", b)
 	}
-	if strings.Contains(rr.Body.String(), "total_candidatos_local") {
-		t.Error("ya no deben salir los totales locales")
-	}
-
-	// ?contar=0 no abre los listados
-	rr = pedir(h, "GET", "/api/computrabajo/vacantes?contar=0", nil)
-	if !strings.Contains(rr.Body.String(), `"total_candidatos":null`) {
-		t.Errorf("con contar=0 el total debe ser null: %s", rr.Body.String())
+	// Ni ?refrescar=1 ni una lista vieja vuelven a abrir el portal.
+	ctrl.muCache.Lock()
+	ctrl.cacheOfertasEn = time.Now().Add(-24 * time.Hour)
+	ctrl.muCache.Unlock()
+	pedir(h, "GET", "/api/computrabajo/vacantes?refrescar=1", nil)
+	ctrl.refrescos.Wait()
+	if falsa.listados != lecturas {
+		t.Errorf("GET /api/computrabajo/vacantes abrió Computrabajo: lecturas %d→%d", lecturas, falsa.listados)
 	}
 
 	ctrl.Detener()
@@ -396,6 +401,7 @@ func TestVacantesIncluyenHojasDeVidaDelCorreo(t *testing.T) {
 	ctrl.fabricaOfertas = func(int) FuenteOfertas { return &ofertasFalsas{} }
 	ctrl.numCuentas = 1
 	h := (&ServidorWeb{controlador: ctrl}).rutas()
+	leerEnVentana(t, ctrl)
 
 	rr := pedir(h, "GET", "/api/computrabajo/vacantes?contar=0", nil)
 	var vacantes []VacanteComputrabajo
@@ -417,62 +423,32 @@ func TestVacantesIncluyenHojasDeVidaDelCorreo(t *testing.T) {
 	}
 }
 
-// Con un análisis en curso y sin lista guardada la pantalla no se queda en blanco: recibe la
-// vacante que se está analizando (y la del correo), no un 409.
-func TestVacantesDuranteAnalisisSinListaGuardada(t *testing.T) {
+// Sin ninguna ventana leída (primer arranque) la pantalla recibe una lista vacía al instante: no se abre
+// Computrabajo fuera de las ventanas programadas, ni aunque haya un análisis en curso.
+func TestVacantesSinListaGuardadaNoAbrenElPortal(t *testing.T) {
 	cfg, _ := montarDescargas(t)
 	cfg.UsuarioComputrabajo, cfg.ClaveComputrabajo = "u", "p"
 	ctrl := NuevoControladorRRHH(cfg, NuevoRepositorioDisco(cfg.DirectorioDescargas), "")
 	ctrl.numCuentas = 1
-	ctrl.fabricaOfertas = func(int) FuenteOfertas { t.Fatal("no debe abrir Computrabajo durante un análisis"); return nil }
-	ctrl.jobActual = nuevoJobAnalisis("ABCDEF123456", "Operador de buses")
+	ctrl.fabricaOfertas = func(int) FuenteOfertas { t.Error("no debe abrir Computrabajo"); return &ofertasFalsas{} }
 	h := (&ServidorWeb{controlador: ctrl}).rutas()
 
-	rr := pedir(h, "GET", "/api/computrabajo/vacantes", nil)
-	if rr.Code != 200 {
-		t.Fatalf("código %d: %s", rr.Code, rr.Body.String())
-	}
-	if rr.Header().Get("X-Vacantes-Fuente") != "parcial-analisis-en-curso" {
-		t.Errorf("fuente: %q", rr.Header().Get("X-Vacantes-Fuente"))
-	}
-	var vacantes []VacanteComputrabajo
-	if err := json.Unmarshal(rr.Body.Bytes(), &vacantes); err != nil || len(vacantes) != 1 || vacantes[0].ID != "ABCDEF123456" {
-		t.Errorf("respuesta: %s", rr.Body.String())
+	for _, conJob := range []bool{false, true} {
+		if conJob {
+			ctrl.jobActual = nuevoJobAnalisis("ABCDEF123456", "Operador de buses")
+		}
+		rr := pedir(h, "GET", "/api/computrabajo/vacantes", nil)
+		if rr.Code != 200 || rr.Header().Get("X-Vacantes-Fuente") != "cache-programada" {
+			t.Fatalf("job=%v: código %d, fuente %q: %s", conJob, rr.Code, rr.Header().Get("X-Vacantes-Fuente"), rr.Body.String())
+		}
+		if strings.TrimSpace(rr.Body.String()) != "[]" {
+			t.Errorf("job=%v: sin ventana leída la lista va vacía: %s", conJob, rr.Body.String())
+		}
 	}
 }
 
-// Una lista leída hace instantes se reutiliza, y la pedida con conteo exige que los traiga.
-func TestVacantesReutilizaListaReciente(t *testing.T) {
-	cfg, _ := montarDescargas(t)
-	cfg.UsuarioComputrabajo, cfg.ClaveComputrabajo = "u", "p"
-	falsa := &ofertasFalsas{}
-	ctrl := NuevoControladorRRHH(cfg, NuevoRepositorioDisco(cfg.DirectorioDescargas), "")
-	ctrl.fabricaOfertas = func(int) FuenteOfertas { return falsa }
-	ctrl.numCuentas = 1
-	h := (&ServidorWeb{controlador: ctrl}).rutas()
-
-	if rr := pedir(h, "GET", "/api/computrabajo/vacantes?contar=0", nil); rr.Code != 200 {
-		t.Fatalf("primera: %d", rr.Code)
-	}
-	listados := falsa.listados
-	// Sin conteos guardados, pedirlos obliga a leer de nuevo; la rápida sí se sirve de la lista.
-	rr := pedir(h, "GET", "/api/computrabajo/vacantes?contar=0", nil)
-	if rr.Header().Get("X-Vacantes-Fuente") != "cache-reciente" || falsa.listados != listados {
-		t.Errorf("la lista reciente debía reutilizarse (fuente %q, lecturas %d→%d)", rr.Header().Get("X-Vacantes-Fuente"), listados, falsa.listados)
-	}
-	// Sin conteos guardados, pedirlos sirve la lista igual y los lee en segundo plano.
-	if rr := pedir(h, "GET", "/api/computrabajo/vacantes", nil); rr.Header().Get("X-Vacantes-Fuente") != "cache-actualizando" {
-		t.Errorf("sin conteos en la lista guardada debía actualizarse en segundo plano: %q", rr.Header().Get("X-Vacantes-Fuente"))
-	}
-	ctrl.refrescos.Wait()
-	if rr := pedir(h, "GET", "/api/computrabajo/vacantes", nil); rr.Header().Get("X-Vacantes-Fuente") != "cache-reciente" {
-		t.Error("con conteos guardados y recientes se reutiliza")
-	}
-	ctrl.Detener()
-}
-
-// Una lista vieja se responde al instante aunque el navegador esté ocupado (antes la petición esperaba
-// a que terminara, p. ej., el conteo del proceso automático), y se actualiza en segundo plano.
+// Una lista vieja se responde al instante aunque el navegador esté ocupado y no dispara refrescos; la
+// lista sobrevive a un reinicio.
 func TestVacantesNoEsperanAlNavegador(t *testing.T) {
 	cfg, _ := montarDescargas(t)
 	cfg.UsuarioComputrabajo, cfg.ClaveComputrabajo = "u", "p"
@@ -482,29 +458,29 @@ func TestVacantesNoEsperanAlNavegador(t *testing.T) {
 	ctrl.numCuentas = 1
 	h := (&ServidorWeb{controlador: ctrl}).rutas()
 
-	ctrl.guardarOfertasEnCache([]ofertaConConteo{{OfertaLaboral: modelos.OfertaLaboral{Titulo: "Operador vieja", ID: "VIEJA0000001", Cuenta: 1}}})
+	ctrl.guardarOfertasEnCache([]ofertaConConteo{
+		{OfertaLaboral: modelos.OfertaLaboral{Titulo: "Operador vieja", ID: "VIEJA0000001", Cuenta: 1}},
+		{OfertaLaboral: modelos.OfertaLaboral{Titulo: "Conductor vieja", ID: "VIEJA0000002", Cuenta: 0}},
+	})
 	ctrl.muCache.Lock()
 	ctrl.cacheOfertasEn = time.Now().Add(-time.Hour)
 	ctrl.muCache.Unlock()
 
-	ctrl.semCT <- struct{}{} // otro tiene el navegador
+	ctrl.semComputrabajo <- struct{}{} // otro tiene el navegador
 	listo := make(chan *httptest.ResponseRecorder, 1)
 	go func() { listo <- pedir(h, "GET", "/api/computrabajo/vacantes", nil) }()
 	select {
 	case rr := <-listo:
-		if rr.Header().Get("X-Vacantes-Fuente") != "cache-actualizando" || !strings.Contains(rr.Body.String(), "VIEJA0000001") {
+		if rr.Header().Get("X-Vacantes-Fuente") != "cache-programada" || !strings.Contains(rr.Body.String(), "VIEJA0000001") {
 			t.Errorf("fuente %q: %s", rr.Header().Get("X-Vacantes-Fuente"), rr.Body.String())
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("la lista esperó al navegador")
 	}
-	if ctrl.refrescarVacantes() {
-		t.Error("solo debe haber un refresco a la vez")
-	}
-	<-ctrl.semCT // se libera el navegador: el refresco sigue
+	<-ctrl.semComputrabajo
 	ctrl.refrescos.Wait()
-	if lista, _ := ctrl.ofertasEnCache(); !tieneConteos(lista) {
-		t.Errorf("el refresco debía dejar la lista con conteos: %+v", lista)
+	if falsa.listados != 0 {
+		t.Errorf("no debe refrescar en segundo plano: %d lecturas", falsa.listados)
 	}
 
 	// La lista sobrevive a un reinicio, con la cuenta de cada vacante.
@@ -527,8 +503,9 @@ func TestVacantesSoloConductorYOperador(t *testing.T) {
 	ctrl := NuevoControladorRRHH(cfg, NuevoRepositorioDisco(cfg.DirectorioDescargas), "")
 	ctrl.fabricaOfertas = func(int) FuenteOfertas { return &ofertasFalsas{} }
 	ctrl.numCuentas = 1
-	t.Cleanup(ctrl.Detener) // espera el refresco de conteos en segundo plano
+	t.Cleanup(ctrl.Detener)
 	h := (&ServidorWeb{controlador: ctrl}).rutas()
+	leerEnVentana(t, ctrl)
 
 	var vacantes []VacanteComputrabajo
 	rr := pedir(h, "GET", "/api/computrabajo/vacantes", nil)

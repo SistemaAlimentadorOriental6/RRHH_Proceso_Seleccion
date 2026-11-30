@@ -19,6 +19,14 @@ export function validarCredencialesAcceso(
   const errores: ResultadoValidacionCredenciales['errores'] = {};
   const correoLimpio = credenciales.correoElectronico.trim();
 
+  // Un candidato entra solo con su cédula (el servidor la toma como usuario y contraseña).
+  if (/^\d+$/.test(correoLimpio)) {
+    if (correoLimpio.length < 6 || correoLimpio.length > 12) {
+      errores.correoElectronico = 'La cédula debe tener entre 6 y 12 dígitos.';
+    }
+    return { esValido: Object.keys(errores).length === 0, errores };
+  }
+
   if (!correoLimpio) {
     errores.correoElectronico = 'Ingresa tu correo electrónico para continuar.';
   } else if (!PATRON_CORREO.test(correoLimpio)) {

@@ -45,6 +45,10 @@ var reEtiquetasHTML = regexp.MustCompile(`(?s)<(?:script|style)[^>]*>.*?</(?:scr
 // descarta lo que no es una hoja de vida, extrae cédula, teléfono y correo, y decide si la persona
 // busca trabajo de conductor u operador. SMTP solo envía; para leer se usa IMAP, del mismo servidor.
 type AgenteCorreo struct {
+	muLectura  sync.Mutex
+	leidoEn    time.Time
+	errLectura error
+
 	// mu serializa las lecturas del buzón: el proceso automático y un análisis pueden coincidir y
 	// ambos escriben el mismo estado.
 	mu  sync.Mutex
@@ -64,10 +68,53 @@ func NuevoAgenteCorreo(cfg *configuracion.Configuracion, ia *AgenteIA) *AgenteCo
 }
 
 // estadoCorreo recuerda hasta dónde se leyó el buzón. Si el servidor renumera el buzón
-// (UIDValidity distinto) se empieza de cero; las hojas ya guardadas se reconocen por su Message-ID.
+// (UIDValidity distinto) se empieza de cero; UIDsConsolidados evita releer correos ya consolidados.
 type estadoCorreo struct {
-	UIDValidity uint32 `json:"uid_validity"`
-	UltimoUID   uint32 `json:"ultimo_uid"`
+	UIDValidity      uint32   `json:"uid_validity"`
+	UltimoUID        uint32   `json:"ultimo_uid"`
+	UIDsConsolidados []uint32 `json:"uids_consolidados,omitempty"`
+}
+
+const maxUIDsConsolidados = 5000
+
+func mapaUIDsConsolidados(estado estadoCorreo, previas []modelos.HojaVidaCorreo, iaDisponible bool) map[uint32]bool {
+	porUID := make(map[uint32]modelos.HojaVidaCorreo, len(previas))
+	consolidadas := make(map[uint32]bool, len(estado.UIDsConsolidados)+len(previas))
+	for _, p := range previas {
+		if p.UID == 0 {
+			continue
+		}
+		porUID[p.UID] = p
+		necesitaReparacion := textoIlegible(p.TextoCV) || (iaDisponible && len(p.AdjuntosSinLeer) > 0)
+		if !necesitaReparacion {
+			consolidadas[p.UID] = true
+		}
+	}
+	for _, uid := range estado.UIDsConsolidados {
+		if uid == 0 {
+			continue
+		}
+		if p, existe := porUID[uid]; existe {
+			if textoIlegible(p.TextoCV) || (iaDisponible && len(p.AdjuntosSinLeer) > 0) {
+				continue
+			}
+		}
+		consolidadas[uid] = true
+	}
+	return consolidadas
+}
+
+func registrarUIDConsolidado(estado *estadoCorreo, set map[uint32]bool, uid uint32) bool {
+	if uid == 0 || set[uid] {
+		return false
+	}
+	set[uid] = true
+	estado.UIDsConsolidados = append(estado.UIDsConsolidados, uid)
+	if len(estado.UIDsConsolidados) > maxUIDsConsolidados {
+		sort.Slice(estado.UIDsConsolidados, func(i, j int) bool { return estado.UIDsConsolidados[i] < estado.UIDsConsolidados[j] })
+		estado.UIDsConsolidados = estado.UIDsConsolidados[len(estado.UIDsConsolidados)-maxUIDsConsolidados:]
+	}
+	return true
 }
 
 func (a *AgenteCorreo) rutaEstado() string     { return filepath.Join(a.dir, "estado.json") }
@@ -113,6 +160,24 @@ func (a *AgenteCorreo) conectar() (*client.Client, error) {
 // ProcesarNuevos lee los correos llegados desde la última vez y guarda las hojas de vida halladas.
 // Devuelve cuántos correos nuevos revisó y cuántos guardó como hoja de vida.
 func (a *AgenteCorreo) ProcesarNuevos(ctx context.Context) (revisados, guardados int, err error) {
+	revisados, guardados, err = a.procesarNuevos(ctx)
+	if ctx.Err() == nil { // una lectura cancelada no dice nada del buzón
+		a.muLectura.Lock()
+		a.leidoEn, a.errLectura = time.Now(), err
+		a.muLectura.Unlock()
+	}
+	return revisados, guardados, err
+}
+
+// UltimaLectura devuelve cuándo terminó la última lectura del buzón (cero si no ha habido) y su error.
+// Usa su propio candado: mu queda tomado durante toda una lectura.
+func (a *AgenteCorreo) UltimaLectura() (time.Time, error) {
+	a.muLectura.Lock()
+	defer a.muLectura.Unlock()
+	return a.leidoEn, a.errLectura
+}
+
+func (a *AgenteCorreo) procesarNuevos(ctx context.Context) (revisados, guardados int, err error) {
 	if !a.cfg.CorreoActivo() {
 		return 0, 0, errors.New("buzón no configurado (CORREO_USUARIO y CORREO_CLAVE en el .env)")
 	}
@@ -158,13 +223,13 @@ func (a *AgenteCorreo) ProcesarNuevos(ctx context.Context) (revisados, guardados
 	}
 	sort.Slice(nuevos, func(i, j int) bool { return nuevos[i] < nuevos[j] })
 
-	// Al arrancar se vuelven a mirar los últimos correos ya leídos: los que se descartaron con reglas
-	// anteriores (o cuyo adjunto no se pudo leer) no se habrían vuelto a ver nunca, porque el puntero ya
-	// pasó de largo. Los que ya son hoja de vida se reconocen por su Message-ID y no se repiten.
+	// Al arrancar se revisan solo los últimos correos pendientes (no consolidados ni ya guardados con texto legible).
 	var previas []modelos.HojaVidaCorreo
 	if err := leerJSON(a.rutaResultados(), &previas); err != nil {
 		return 0, 0, fmt.Errorf("resultados previos ilegibles: %w", err)
 	}
+	iaDisponible := a.ia != nil && a.ia.Disponible()
+	uidsConsolidados := mapaUIDsConsolidados(estado, previas, iaDisponible)
 	if !a.releido && a.UltimasEnPrimeraLectura > 0 && estado.UltimoUID > 0 {
 		rangoViejo := new(imap.SeqSet)
 		rangoViejo.AddRange(1, estado.UltimoUID)
@@ -172,7 +237,14 @@ func (a *AgenteCorreo) ProcesarNuevos(ctx context.Context) (revisados, guardados
 		criterioViejo.Uid = rangoViejo
 		if viejos, err := c.UidSearch(criterioViejo); err == nil {
 			sort.Slice(viejos, func(i, j int) bool { return viejos[i] < viejos[j] })
-			viejos = viejos[max(0, len(viejos)-a.UltimasEnPrimeraLectura):]
+			ultimos := viejos[max(0, len(viejos)-a.UltimasEnPrimeraLectura):]
+			filtrados := make([]uint32, 0, len(ultimos))
+			for _, uid := range ultimos {
+				if !uidsConsolidados[uid] {
+					filtrados = append(filtrados, uid)
+				}
+			}
+			viejos = filtrados
 			// Las hojas guardadas con texto de basura (PDF mal leído) se vuelven a leer sea cual sea su antigüedad.
 			rotas := 0
 			for _, p := range previas {
@@ -182,9 +254,11 @@ func (a *AgenteCorreo) ProcesarNuevos(ctx context.Context) (revisados, guardados
 				}
 			}
 			sort.Slice(viejos, func(i, j int) bool { return viejos[i] < viejos[j] })
-			nuevos = append(append([]uint32(nil), viejos...), nuevos...)
+			if len(viejos) > 0 {
+				nuevos = append(append([]uint32(nil), viejos...), nuevos...)
+				fmt.Printf("[*] Buzón: se vuelven a revisar %d correos pendientes (los últimos %d no consolidados y %d con texto ilegible)\n", len(viejos), len(viejos)-rotas, rotas)
+			}
 			a.releido = true
-			fmt.Printf("[*] Buzón: se vuelven a revisar %d correos ya leídos (los últimos %d y %d con texto ilegible)\n", len(viejos), len(viejos)-rotas, rotas)
 		}
 	}
 	if len(nuevos) == 0 {
@@ -229,9 +303,14 @@ func (a *AgenteCorreo) ProcesarNuevos(ctx context.Context) (revisados, guardados
 		if limite > 0 { // del más nuevo al más viejo también dentro del lote
 			sort.Slice(mensajes, func(i, j int) bool { return mensajes[i].uid > mensajes[j].uid })
 		}
+		cambioHojas := false
 		for _, m := range mensajes {
 			if limite > 0 && revisados >= limite {
 				break
+			}
+			if uidsConsolidados[m.uid] && m.uid <= estado.UltimoUID {
+				yaGuardados++
+				continue
 			}
 			revisados++
 			h, ok := a.analizarCorreo(ctx, m)
@@ -242,11 +321,15 @@ func (a *AgenteCorreo) ProcesarNuevos(ctx context.Context) (revisados, guardados
 			// Un reenvío ("Fwd:") o un segundo envío del mismo CV trae los mismos adjuntos.
 			if conocidos[h.MessageID] || (h.HuellaAdjuntos != "" && conocidos["huella:"+h.HuellaAdjuntos]) {
 				yaGuardados++
-				// Al releer, si ahora se pudo leer más (p. ej. el PDF que venía como enlace) se completa su hoja.
+				registrarUIDConsolidado(&estado, uidsConsolidados, m.uid)
 				if i := slices.IndexFunc(previas, func(p modelos.HojaVidaCorreo) bool {
 					return p.MessageID == h.MessageID || (h.HuellaAdjuntos != "" && p.HuellaAdjuntos == h.HuellaAdjuntos)
 				}); i >= 0 {
-					fusionarHoja(&previas[i], h)
+					necesitaMejora := textoIlegible(previas[i].TextoCV) || !previas[i].TextoLeido || (iaDisponible && len(previas[i].AdjuntosSinLeer) > 0)
+					if necesitaMejora {
+						fusionarHoja(&previas[i], h)
+						cambioHojas = true
+					}
 				}
 				continue
 			}
@@ -258,10 +341,14 @@ func (a *AgenteCorreo) ProcesarNuevos(ctx context.Context) (revisados, guardados
 			if i := slices.IndexFunc(previas, func(p modelos.HojaVidaCorreo) bool { return mismaPersona(p, h) }); i >= 0 {
 				fmt.Printf("[auto] Buzón: correo %d (%q) es de la misma persona que %q; se une a su hoja de vida\n", m.uid, h.Asunto, previas[i].Nombre)
 				fusionarHoja(&previas[i], h)
+				registrarUIDConsolidado(&estado, uidsConsolidados, m.uid)
+				cambioHojas = true
 				unidos++
 				continue
 			}
 			previas = append(previas, h)
+			registrarUIDConsolidado(&estado, uidsConsolidados, m.uid)
+			cambioHojas = true
 			guardados++
 			aviso := ""
 			if h.InteresConductor == ConductorNo {
@@ -271,8 +358,10 @@ func (a *AgenteCorreo) ProcesarNuevos(ctx context.Context) (revisados, guardados
 				nombreDe(h), m.uid, h.Asunto, h.InteresConductor, h.MotivoConductor, aviso)
 		}
 		// Se avanza el puntero solo cuando el lote quedó guardado: si algo falla se reintenta.
-		if err := utilidades.EscribirJSONAtomico(a.rutaResultados(), previas, true); err != nil {
-			return revisados, guardados, fmt.Errorf("no se pudieron guardar las hojas de vida: %w", err)
+		if cambioHojas {
+			if err := utilidades.EscribirJSONAtomico(a.rutaResultados(), previas, true); err != nil {
+				return revisados, guardados, fmt.Errorf("no se pudieron guardar las hojas de vida: %w", err)
+			}
 		}
 		if limite > 0 {
 			if revisados >= limite {
@@ -650,9 +739,14 @@ func (a *AgenteCorreo) analizarCorreo(ctx context.Context, m correoCrudo) (model
 
 	// Aviso de un formulario web: la persona está en los campos del cuerpo, no en el remitente.
 	form := camposFormulario(cuerpo)
-	h.Nombre = h.NombreRemitente
+	// El nombre solo sale del formulario o de la hoja de vida: el del remitente es el de la cuenta de correo,
+	// y mucha gente envía su hoja de vida desde otra cuenta.
 	if n := form["nombre"] + form["nombres"]; n != "" {
 		h.Nombre = n
+	} else if n := nombreEnCV(textoCV); n != "" {
+		h.Nombre = n
+	} else {
+		h.Nombre = nombreEnCV(cuerpo)
 	}
 
 	// Contacto: primero lo que dice la hoja de vida; si no hay, el remitente.
@@ -733,6 +827,10 @@ func guardarAdjunto(carpeta string, ad adjuntoLeido) (string, error) {
 // transcribirArchivo le pide a la IA el texto de un PDF escaneado o de una foto de la hoja de vida
 // (no hay OCR local). Es el mismo servicio que ya recibe las hojas de vida para calificarlas.
 func (a *AgenteIA) transcribirArchivo(ctx context.Context, nombre string, datos []byte) (string, error) {
+	// El modelo local solo lee texto: los escaneos y fotos se leen con OCR (Tesseract) y el texto se usa tal cual.
+	if a.esOllama() {
+		return utilidades.TextoPorOCRBytes(nombre, datos)
+	}
 	mime := map[string]string{
 		".pdf": "application/pdf", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
 		".webp": "image/webp", ".heic": "image/heic", ".tif": "image/tiff", ".tiff": "image/tiff", ".bmp": "image/bmp",
@@ -773,7 +871,7 @@ Responde SOLO un JSON: {"aplica":"si" o "no","motivo":"una frase en español"}.
 <<<HOJA DE VIDA>>>
 ` + texto + `
 <<<FIN>>>`
-	crudo, err := a.ia.generar(ctx, prompt, true, 300)
+	crudo, err := a.ia.generarRapido(ctx, prompt, true, 300)
 	if err != nil {
 		return "", "", err
 	}

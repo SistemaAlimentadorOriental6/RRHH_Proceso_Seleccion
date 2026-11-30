@@ -59,8 +59,133 @@ type AgenteComputrabajo struct {
 	cancelAlloc context.CancelFunc
 	sesionCtx   context.Context
 	cancelSes   context.CancelFunc
+	// verificadaEn es la última AsegurarAutenticacion correcta en sesionCtx; cero = hay que verificar.
+	verificadaEn time.Time
 
 	http *http.Client
+
+	ritmo           ConfiguracionRitmoComputrabajo
+	limitador       LimitadorRitmo
+	limitadorPropio bool // un limitador inyectado no se sustituye al cambiar la configuración
+	cortacircuitos  CortacircuitosPortal
+
+	muConteos sync.Mutex
+	conteos   map[string]int // inscritos visibles en /Company/Offers, por ID de oferta
+
+	// muFicha reserva la pestaña de fichas reutilizable. Cuelga de sesionCtx, así que cerrar o
+	// recrear la sesión la cierra también; cualquier fallo la descarta y la siguiente ficha abre otra.
+	muFicha     sync.Mutex
+	tabFicha    context.Context
+	cancelFicha context.CancelFunc
+}
+
+// ConConfiguracionRitmo fija pausas y filtros. Debe llamarse antes de usar el agente.
+func (a *AgenteComputrabajo) ConConfiguracionRitmo(cfg ConfiguracionRitmoComputrabajo) *AgenteComputrabajo {
+	a.ritmo = cfg
+	if !a.limitadorPropio {
+		a.limitador = NuevoLimitadorRitmoConJitter(cfg)
+	}
+	return a
+}
+
+// ConLimitadorRitmo inyecta el limitador (nil se ignora). Debe llamarse antes de usar el agente.
+func (a *AgenteComputrabajo) ConLimitadorRitmo(l LimitadorRitmo) *AgenteComputrabajo {
+	if l != nil {
+		a.limitador, a.limitadorPropio = l, true
+	}
+	return a
+}
+
+// ConCortacircuitos inyecta el cortacircuitos (nil se ignora); permite compartirlo entre instancias
+// del agente para que recrear Chrome no lo cierre. Debe llamarse antes de usar el agente.
+func (a *AgenteComputrabajo) ConCortacircuitos(c CortacircuitosPortal) *AgenteComputrabajo {
+	if c != nil {
+		a.cortacircuitos = c
+	}
+	return a
+}
+
+// Cortacircuitos expone el estado de bloqueo de la corrida (y Reiniciar para una corrida nueva).
+func (a *AgenteComputrabajo) Cortacircuitos() CortacircuitosPortal {
+	return a.cortacircuitos
+}
+
+// EsperarEntreVacantes aplica la pausa configurada entre dos vacantes.
+func (a *AgenteComputrabajo) EsperarEntreVacantes(ctx context.Context) error {
+	return a.limitador.Esperar(ctx, PausaVacante)
+}
+
+// ConteosResumenOfertas devuelve (copia) los inscritos que /Company/Offers mostraba por oferta en la
+// última llamada a ObtenerOfertasActivas. Una oferta ausente no traía conteo visible.
+func (a *AgenteComputrabajo) ConteosResumenOfertas() map[string]int {
+	a.muConteos.Lock()
+	defer a.muConteos.Unlock()
+	copia := make(map[string]int, len(a.conteos))
+	for id, n := range a.conteos {
+		copia[id] = n
+	}
+	return copia
+}
+
+// navegar abre u en la pestaña ses si el cortacircuitos lo permite y le entrega el código HTTP del
+// documento. Los bloqueos vuelven como errores permanentes: reintentar no debe insistir.
+func (a *AgenteComputrabajo) navegar(ses context.Context, u string) (err error) {
+	defer func() { a.invalidarSiErrorPortal(err) }()
+	if err := a.cortacircuitos.Permitir(); err != nil {
+		return permanente(err)
+	}
+	resp, err := chromedp.RunResponse(ses, chromedp.Navigate(u))
+	if err != nil {
+		return err
+	}
+	if resp != nil {
+		if err := a.cortacircuitos.EvaluarRespuestaHTTP(int(resp.Status), cabecerasHTTP(resp.Headers)); err != nil {
+			return permanente(err)
+		}
+	}
+	return chromedp.Run(ses, chromedp.WaitReady("body", chromedp.ByQuery))
+}
+
+// scriptEstadoPagina reúne URL, título y marcadores de retos anti-bot conocidos. No se usa la
+// insignia invisible de reCAPTCHA v3: aparece en formularios normales y daría falsos positivos.
+const scriptEstadoPagina = `
+	(() => {
+		const selectores = ['#challenge-form', '#challenge-running', '#cf-challenge-running', '.cf-browser-verification',
+			'iframe[src*="challenges.cloudflare.com"]', '#px-captcha', 'iframe[src*="captcha-delivery.com"]',
+			'iframe[src*="hcaptcha.com"]', 'iframe[src*="recaptcha"][src*="anchor"]:not([src*="size=invisible"])',
+			'iframe[src*="_Incapsula_Resource"]'];
+		return {
+			url: location.href,
+			titulo: document.title || '',
+			elementos: selectores.filter(s => { try { return !!document.querySelector(s); } catch (e) { return false; } })
+		};
+	})()
+`
+
+// verificarPagina pasa la página actual por el cortacircuitos (login, Account/Used, retos).
+func (a *AgenteComputrabajo) verificarPagina(ses context.Context) (err error) {
+	defer func() { a.invalidarSiErrorPortal(err) }()
+	var estado struct {
+		URL       string   `json:"url"`
+		Titulo    string   `json:"titulo"`
+		Elementos []string `json:"elementos"`
+	}
+	if err := chromedp.Run(ses, chromedp.Evaluate(scriptEstadoPagina, &estado)); err != nil {
+		return err
+	}
+	if err := a.cortacircuitos.EvaluarPagina(EstadoPagina{URL: estado.URL, Titulo: estado.Titulo, ElementosDesafio: estado.Elementos}); err != nil {
+		return permanente(err)
+	}
+	return nil
+}
+
+// cabecerasHTTP convierte las cabeceras de CDP al tipo de net/http.
+func cabecerasHTTP(h network.Headers) http.Header {
+	res := make(http.Header, len(h))
+	for k, v := range h {
+		res.Set(k, fmt.Sprint(v))
+	}
+	return res
 }
 
 // limpiarLocksPerfil elimina candados residuales y procesos huérfanos que impiden el arranque de Chrome.
@@ -88,9 +213,11 @@ func limpiarLocksPerfil(dirPerfil string) {
 // NuevoAgenteComputrabajo inicializa el agente con el perfil persistente de Chrome.
 func NuevoAgenteComputrabajo(cfg *configuracion.Configuracion) *AgenteComputrabajo {
 	a := &AgenteComputrabajo{
-		cfg:  cfg,
-		http: nuevoClienteHTTP(45 * time.Second),
+		cfg:            cfg,
+		http:           nuevoClienteHTTP(45 * time.Second),
+		cortacircuitos: NuevoCortacircuitosComputrabajo(),
 	}
+	a.ConConfiguracionRitmo(ConfiguracionRitmoPorDefecto())
 	a.mu.Lock()
 	a.crearSesionLocked()
 	a.mu.Unlock()
@@ -99,17 +226,28 @@ func NuevoAgenteComputrabajo(cfg *configuracion.Configuracion) *AgenteComputraba
 
 // crearSesionLocked lanza un Chrome nuevo con el perfil persistente. Requiere a.mu tomado.
 func (a *AgenteComputrabajo) crearSesionLocked() {
-	// Limpiar candados y procesos huérfanos residuales de ejecuciones previas
+	a.verificadaEn = time.Time{} // un Chrome nuevo no hereda la verificación del anterior
+	// Solo se limpia a la fuerza si Chrome no arranca: un candado viejo de un cierre anormal lo recupera
+	// Chrome solo (Windows lo suelta al morir el proceso; en Linux mira si el PID vive); lo que impide
+	// arrancar es un Chrome huérfano vivo con este perfil (sale con "perfil en uso"), o un candado de otro host.
+	if a.lanzarChromeLocked() == nil {
+		return
+	}
+	a.cancelAlloc()
 	limpiarLocksPerfil(a.cfg.DirectorioPerfilCP)
+	if a.lanzarChromeLocked() != nil {
+		a.cancelSes() // sesion() verá el contexto cancelado y lo recreará en la siguiente llamada
+	}
+}
 
-	opts := opcionesChrome(true, chromedp.UserDataDir(a.cfg.DirectorioPerfilCP))
+// lanzarChromeLocked abre el allocator y el navegador con el perfil persistente. Requiere a.mu tomado.
+func (a *AgenteComputrabajo) lanzarChromeLocked() error {
+	opts := opcionesChromeNativas(true, chromedp.UserDataDir(a.cfg.DirectorioPerfilCP))
 	a.allocCtx, a.cancelAlloc = chromedp.NewExecAllocator(context.Background(), opts...)
 	a.sesionCtx, a.cancelSes = chromedp.NewContext(a.allocCtx, chromedp.WithErrorf(func(string, ...interface{}) {}))
 	// Arrancar el navegador ya: las pestañas que cuelgan de una sesión sin navegador lanzan cada una
 	// su propio Chrome y chromedp cierra dos veces el mismo canal ("close of closed channel").
-	if err := chromedp.Run(a.sesionCtx); err != nil {
-		a.cancelSes() // sesion() verá el contexto cancelado y lo recreará en la siguiente llamada
-	}
+	return chromedp.Run(a.sesionCtx)
 }
 
 func (a *AgenteComputrabajo) Nombre() string {
@@ -135,10 +273,20 @@ func (a *AgenteComputrabajo) SesionContexto() context.Context {
 	return a.sesion()
 }
 
-// Cerrar libera el contexto del navegador.
+// plazoCierreChrome es cuánto se espera a que Chrome se cierre solo antes de matarlo.
+const plazoCierreChrome = 5 * time.Second
+
+// Cerrar cierra el navegador: primero con Browser.close (Chrome guarda cookies y perfil y sale) y,
+// si no termina en plazoCierreChrome o no responde, cancelando los contextos (mata el proceso).
 func (a *AgenteComputrabajo) Cerrar() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.verificadaEn = time.Time{}
+	if a.sesionCtx != nil && a.sesionCtx.Err() == nil {
+		ctxCierre, cancelar := context.WithTimeout(a.sesionCtx, plazoCierreChrome)
+		_ = chromedp.Cancel(ctxCierre)
+		cancelar()
+	}
 	if a.cancelSes != nil {
 		a.cancelSes()
 	}
@@ -153,25 +301,52 @@ func (a *AgenteComputrabajo) AsegurarAutenticacion(ctx context.Context) error {
 		return fmt.Errorf("credenciales de Computrabajo no configuradas en variables de entorno")
 	}
 
-	ses := a.sesion()
-	sesionActiva := func(u string) bool {
-		return u != "" && !strings.Contains(u, "Login") && !strings.Contains(u, "Account/Used")
+	if err := a.cortacircuitos.Permitir(); err != nil {
+		a.invalidarVerificacion()
+		return err
+	}
+	// Un grupo o una corrida autentican antes de cada vacante: si la sesión se comprobó hace poco
+	// en este mismo Chrome, no se vuelve a abrir /Company/Offers.
+	a.mu.Lock()
+	reciente := !a.verificadaEn.IsZero() && time.Since(a.verificadaEn) < ttlVerificacionSesion &&
+		a.sesionCtx != nil && a.sesionCtx.Err() == nil
+	a.mu.Unlock()
+	if reciente {
+		return nil
 	}
 
-	var urlActual string
-	err := chromedp.Run(ses,
-		chromedp.Navigate(a.cfg.URLOfertas),
-		chromedp.WaitReady("body", chromedp.ByQuery),
-	)
+	ses := a.sesion()
+	operacion, cancelar := context.WithCancel(ses)
+	defer cancelar()
+	detener := context.AfterFunc(ctx, cancelar)
+	defer detener()
+	// La captura diferida deja la última pantalla aunque el ingreso falle o aparezca un bloqueo.
+	defer registrarMovimiento(ctx, ses, "ct_autenticacion_fin")
+
+	err := a.navegar(operacion, a.cfg.URLOfertas)
+	registrarMovimiento(ctx, ses, "ct_inicio_sesion_previa")
+	if errors.Is(err, ErrCortacircuitosAbierto) {
+		return err
+	}
 	if err == nil {
-		urlActual, _ = esperarURL(ses, func(u string) bool { return u != "" && u != "about:blank" }, 5*time.Second)
-		if sesionActiva(urlActual) {
+		login, err := a.esperarPanel(operacion, true)
+		if err != nil {
+			return err
+		}
+		if !login {
+			a.cortacircuitos.RegistrarAutenticacion()
+			a.marcarVerificada(ses)
 			fmt.Println("[+] Sesión activa en Computrabajo detectada.")
 			return nil
 		}
 	} else if strings.Contains(err.Error(), "ERR_TOO_MANY_REDIRECTS") {
 		// Sesión dañada (cookies viejas): se borran para poder iniciar sesión de cero.
-		_ = chromedp.Run(ses, network.ClearBrowserCookies())
+		_ = chromedp.Run(operacion, network.ClearBrowserCookies())
+		if err := a.navegar(operacion, a.cfg.URLLogin); err != nil {
+			return err
+		}
+	} else {
+		return err
 	}
 
 	fmt.Println("[*] Autenticando en Computrabajo...")
@@ -185,46 +360,64 @@ func (a *AgenteComputrabajo) AsegurarAutenticacion(ctx context.Context) error {
 				p.dispatchEvent(new Event('input', { bubbles: true }));
 				p.dispatchEvent(new Event('change', { bubbles: true }));
 			}
+		})()
+	`
+	scriptEnviarLogin := `
+		(() => {
 			const btn = document.querySelector('input[type="submit"]') || document.querySelector('button[type="submit"]');
 			if (btn) btn.click();
 		})()
 	`
 
-	enviar := func() error {
-		return chromedp.Run(ses,
-			chromedp.Navigate(a.cfg.URLLogin),
-			chromedp.WaitVisible("#UserName", chromedp.ByID),
-			chromedp.SetValue("#UserName", a.cfg.UsuarioComputrabajo, chromedp.ByID),
-			chromedp.Evaluate(scriptPassword, nil),
-		)
-	}
-	err = enviar()
-	if err != nil && strings.Contains(err.Error(), "ERR_TOO_MANY_REDIRECTS") {
-		_ = chromedp.Run(ses, network.ClearBrowserCookies())
-		err = enviar()
-	}
+	formulario, cerrarFormulario := context.WithTimeout(operacion, 20*time.Second)
+	defer cerrarFormulario()
+	err = chromedp.Run(formulario,
+		chromedp.WaitVisible("#UserName", chromedp.ByID),
+		accionMovimiento(ctx, "ct_login_formulario"),
+		chromedp.SetValue("#UserName", a.cfg.UsuarioComputrabajo, chromedp.ByID),
+		chromedp.Evaluate(scriptPassword, nil),
+		accionMovimiento(ctx, "ct_login_diligenciado"), // la clave se ve como puntos
+		chromedp.Evaluate(scriptEnviarLogin, nil),
+	)
 	if err != nil {
 		return fmt.Errorf("error enviando credenciales en Computrabajo: %w", err)
 	}
 
-	// Esperar a que la navegación posterior al envío salga de /Login (máx. 20 s) en vez de dormir fijo.
-	urlActual, _ = esperarURL(ses, func(u string) bool { return u != "" && !strings.Contains(u, "Login") }, 20*time.Second)
-
-	if strings.Contains(urlActual, "Account/Used") {
-		fmt.Println("[!] Aviso: Cuenta en uso por otra sesión. Esperando liberación (10s)...")
-		if !dormir(ctx, 10*time.Second) {
-			return ctx.Err()
-		}
-		_ = chromedp.Run(ses, chromedp.Navigate(a.cfg.URLOfertas), chromedp.WaitReady("body", chromedp.ByQuery))
-		urlActual, _ = esperarURL(ses, func(u string) bool { return u != "" && u != "about:blank" }, 8*time.Second)
+	_, err = a.esperarPanel(operacion, false)
+	registrarMovimiento(ctx, ses, "ct_login_respuesta")
+	if err != nil {
+		return err
 	}
 
-	if !sesionActiva(urlActual) {
-		return fmt.Errorf("falló la autenticación en Computrabajo. Verifique usuario y contraseña")
-	}
-
+	a.cortacircuitos.RegistrarAutenticacion()
+	a.marcarVerificada(ses)
 	fmt.Println("[+] Sesión iniciada exitosamente en Computrabajo.")
 	return nil
+}
+
+// ttlVerificacionSesion es cuánto vale una verificación de sesión correcta antes de repetirla.
+const ttlVerificacionSesion = 5 * time.Minute
+
+// marcarVerificada anota la verificación solo si ses sigue siendo el Chrome vigente.
+func (a *AgenteComputrabajo) marcarVerificada(ses context.Context) {
+	a.mu.Lock()
+	if a.sesionCtx == ses {
+		a.verificadaEn = time.Now()
+	}
+	a.mu.Unlock()
+}
+
+func (a *AgenteComputrabajo) invalidarVerificacion() {
+	a.mu.Lock()
+	a.verificadaEn = time.Time{}
+	a.mu.Unlock()
+}
+
+// invalidarSiErrorPortal olvida la verificación ante /Login (ErrSesionExpirada) o un bloqueo del portal.
+func (a *AgenteComputrabajo) invalidarSiErrorPortal(err error) {
+	if esErrorPortal(err) {
+		a.invalidarVerificacion()
+	}
 }
 
 // ObtenerOfertasActivas extrae la lista de ofertas vigentes en la plataforma.
@@ -253,10 +446,24 @@ func (a *AgenteComputrabajo) ObtenerOfertasActivas(ctx context.Context) ([]model
 				}
 
 				const mId = href.match(/[?&]oi=([^&#]+)/i);
+
+				// Inscritos visibles en la tarjeta: solo un elemento cuyo texto completo sea
+				// "N inscritos/candidatos/postulados" (o el número suelto del enlace al listado);
+				// frases como "3 candidatos nuevos" no cuentan.
+				// shortcut: heurística sin muestra real del DOM de /Company/Offers; validar con una captura.
+				let inscritos = null;
+				const reConteo = /^\s*(\d[\d.]*)\s*(inscritos?|candidatos?|postulados?|hojas de vida)\s*$/i;
+				for (const el of art.querySelectorAll('a, span, strong, b, p, li, div')) {
+					const t = (el.innerText || '').trim();
+					const m = t.match(reConteo) || (el === linkCandidatos ? t.match(/^\s*(\d[\d.]*)\s*$/) : null);
+					if (m) { inscritos = parseInt(m[1].replace(/\./g, ''), 10); break; }
+				}
+
 				ofertas.push({
 					titulo: titulo,
 					url_candidatos: href,
-					id: mId ? mId[1] : ''
+					id: mId ? mId[1] : '',
+					inscritos: inscritos
 				});
 			}
 			return ofertas;
@@ -264,33 +471,54 @@ func (a *AgenteComputrabajo) ObtenerOfertasActivas(ctx context.Context) ([]model
 	`
 
 	ses := a.sesion()
-	var ofertas []modelos.OfertaLaboral
+	var leidas []struct {
+		modelos.OfertaLaboral
+		Inscritos *int `json:"inscritos"`
+	}
 	err := reintentar(ctx, 2, 2*time.Second, func(int) error {
-		if err := chromedp.Run(ses,
-			chromedp.Navigate(a.cfg.URLOfertas),
-			chromedp.WaitReady("body", chromedp.ByQuery),
-		); err != nil {
+		observacion, cancelar := context.WithCancel(ses)
+		defer cancelar()
+		detener := context.AfterFunc(ctx, cancelar)
+		defer detener()
+		if err := a.navegar(observacion, a.cfg.URLOfertas); err != nil {
 			return err
 		}
-		// Esperar el listado; si la cuenta no tiene ofertas el selector nunca aparece y no es un error.
-		esperarCondicion(ses, `document.querySelectorAll('article.listacheckbox').length > 0`, 15*time.Second, 400*time.Millisecond)
-
-		var u string
-		_ = chromedp.Run(ses, chromedp.Location(&u))
-		if strings.Contains(u, "Login") {
-			return permanente(ErrSesionExpirada)
+		login, err := a.esperarPanel(observacion, true)
+		if err != nil {
+			return err
 		}
-		return chromedp.Run(ses, chromedp.Evaluate(scriptExtraerOfertas, &ofertas))
+		if login {
+			return a.verificarPagina(observacion)
+		}
+		esperarCondicion(observacion, `document.querySelectorAll('article.listacheckbox').length > 0`, 15*time.Second, 400*time.Millisecond)
+		if err := a.verificarPagina(observacion); err != nil {
+			return err
+		}
+		registrarMovimiento(ctx, ses, "ct_ofertas")
+		return chromedp.Run(observacion, chromedp.Evaluate(scriptExtraerOfertas, &leidas))
 	})
 	if err != nil {
 		// Un bucle de redirecciones es una sesión dañada (cookies viejas): se borran y se pide iniciar
 		// sesión de nuevo en vez de fallar para siempre con el mismo perfil.
 		if strings.Contains(err.Error(), "ERR_TOO_MANY_REDIRECTS") {
 			_ = chromedp.Run(ses, network.ClearBrowserCookies())
+			a.invalidarVerificacion()
 			return nil, fmt.Errorf("error al obtener ofertas activas (%v): %w", err, ErrSesionExpirada)
 		}
 		return nil, fmt.Errorf("error al obtener ofertas activas: %w", err)
 	}
+
+	ofertas := make([]modelos.OfertaLaboral, 0, len(leidas))
+	conteos := make(map[string]int)
+	for _, o := range leidas {
+		ofertas = append(ofertas, o.OfertaLaboral)
+		if o.Inscritos != nil && *o.Inscritos >= 0 && o.ID != "" {
+			conteos[o.ID] = *o.Inscritos
+		}
+	}
+	a.muConteos.Lock()
+	a.conteos = conteos
+	a.muConteos.Unlock()
 
 	fmt.Printf("[+] Total ofertas activas detectadas: %d\n", len(ofertas))
 	return ofertas, nil
@@ -299,6 +527,7 @@ func (a *AgenteComputrabajo) ObtenerOfertasActivas(ctx context.Context) ([]model
 // ContarCandidatosOferta devuelve cuántas personas se inscribieron a la oferta en Computrabajo,
 // recorriendo el listado completo (scroll y paginación) sin abrir la ficha de cada una.
 // No cuenta a quienes abandonaron el proceso, igual que el motor.
+// Recorre todas las carpetas cf= a propósito: suple al total de inscritos del resumen de /Company/Offers.
 // Es seguro llamarla en paralelo: cada conteo usa su propia pestaña, sin imágenes ni trackers.
 func (a *AgenteComputrabajo) ContarCandidatosOferta(ctx context.Context, urlCandidatos string) (int, error) {
 	tabCtx, cancelTab := chromedp.NewContext(a.sesion())
@@ -312,9 +541,12 @@ func (a *AgenteComputrabajo) ContarCandidatosOferta(ctx context.Context, urlCand
 	if err := chromedp.Run(ctxTimeout, bloquearRecursosPesados()); err != nil {
 		return 0, err
 	}
-	candidatos, _, err := a.obtenerCandidatos(ctx, ctxTimeout, urlCandidatos, 0, false, nil)
+	candidatos, incompleto, err := a.obtenerCandidatos(ctx, ctxTimeout, urlCandidatos, 0, false, nil, opcionesRecorrido{})
 	if err != nil {
 		return 0, err
+	}
+	if incompleto {
+		return len(candidatos), ErrListadoIncompleto
 	}
 	return len(candidatos), nil
 }
@@ -325,6 +557,15 @@ func (a *AgenteComputrabajo) ContarCandidatosOferta(ctx context.Context, urlCand
 // limite (0 = sin límite). Usa su propia pestaña, así que puede correr junto a las fichas.
 // alDescubrir se invoca desde esta goroutine: si bloquea, el recorrido espera.
 func (a *AgenteComputrabajo) ObtenerCandidatosStream(ctx context.Context, urlCandidatos string, limite int, alDescubrir func(*modelos.Candidato)) error {
+	return a.ObtenerCandidatosStreamIncremental(ctx, urlCandidatos, limite, nil, alDescubrir)
+}
+
+// ObtenerCandidatosStreamIncremental es ObtenerCandidatosStream con el filtro de CategoriasPermitidas
+// (cf=) y parada temprana: con clavesConocidas (utilidades.ClaveFicha de cada URL) y
+// UmbralConocidosConsecutivos > 0, deja de recorrer tras esa cantidad de conocidos seguidos.
+// Los conocidos vistos sí se entregan. Una parada temprana devuelve ErrListadoIncompleto: lo no
+// recorrido no prueba que esas personas dejaran la vacante.
+func (a *AgenteComputrabajo) ObtenerCandidatosStreamIncremental(ctx context.Context, urlCandidatos string, limite int, clavesConocidas map[string]struct{}, alDescubrir func(*modelos.Candidato)) error {
 	tabCtx, cancelTab := chromedp.NewContext(a.sesion())
 	defer cancelTab()
 	detener := context.AfterFunc(ctx, cancelTab)
@@ -336,8 +577,13 @@ func (a *AgenteComputrabajo) ObtenerCandidatosStream(ctx context.Context, urlCan
 	if err := chromedp.Run(ctxTimeout, bloquearRecursosPesados()); err != nil {
 		return err
 	}
-	_, incompleto, err := a.obtenerCandidatos(ctx, ctxTimeout, urlCandidatos, limite, false, alDescubrir)
-	if err == nil && incompleto {
+	opciones := opcionesRecorrido{
+		categorias:  func(p string) bool { return a.ritmo.categoriaPermitida(urlCandidatos, p) },
+		conocidas:   clavesConocidas,
+		umbralParar: a.ritmo.UmbralConocidosConsecutivos,
+	}
+	candidatos, incompleto, err := a.obtenerCandidatos(ctx, ctxTimeout, urlCandidatos, limite, false, alDescubrir, opciones)
+	if err == nil && (incompleto || len(candidatos) == 0) {
 		return ErrListadoIncompleto
 	}
 	return err
@@ -385,8 +631,8 @@ const scriptExtraerCandidatos = `
 
 		// Solo páginas del MISMO listado: misma ruta y misma oferta (oi). Antes cualquier enlace con
 		// "p=" o "page=" (filtros, otras ofertas) se visitaba y alargaba el recorrido.
-		// Los enlaces con "cf=" son las otras categorías de la oferta (Recibidos, nuevas…): también
-		// guardan postulados, así que se recorren igual (los candidatos repetidos se descartan por URL).
+		// Los enlaces con "cf=" son las otras categorías de la oferta (Recibidos, Descartados…): se
+		// devuelven todos y Go decide cuáles seguir (categoriaPermitida); los repetidos se descartan por URL.
 		const actual = new URL(window.location.href);
 		const oiActual = actual.searchParams.get('oi');
 		// Sin fragmento ni orden (by/o): ordenar una categoría por nombre, fecha, etc. muestra los mismos
@@ -451,71 +697,168 @@ func normalizarURLPagina(raw string) string {
 	return u.String()
 }
 
-// ObtenerCandidatosDeOferta extrae TODOS los candidatos inscritos en una oferta, recorriendo scroll y paginación.
+// ObtenerCandidatosDeOferta extrae los candidatos de la oferta, recorriendo scroll y paginación de las
+// carpetas que permite CategoriasPermitidas (por defecto, solo la de urlCandidatos).
 // El orden y el índice de los candidatos son deterministas (orden de descubrimiento en la plataforma).
 func (a *AgenteComputrabajo) ObtenerCandidatosDeOferta(ctx context.Context, urlCandidatos string, limite int) ([]*modelos.Candidato, error) {
-	lista, _, err := a.obtenerCandidatos(ctx, a.sesion(), urlCandidatos, limite, true, nil)
+	op := opcionesRecorrido{categorias: func(p string) bool { return a.ritmo.categoriaPermitida(urlCandidatos, p) }}
+	lista, _, err := a.obtenerCandidatos(ctx, a.sesion(), urlCandidatos, limite, true, nil, op)
 	return lista, err
+}
+
+// opcionesRecorrido ajusta obtenerCandidatos; el valor cero recorre todo, como siempre.
+type opcionesRecorrido struct {
+	categorias  func(urlPagina string) bool // nil = todas las categorías cf=
+	conocidas   map[string]struct{}
+	umbralParar int
+}
+
+// seguidorConocidos cuenta conocidos consecutivos en orden de descubrimiento.
+type seguidorConocidos struct {
+	conocidas map[string]struct{}
+	umbral    int
+	seguidos  int
+}
+
+// ver registra una clave y devuelve true cuando ya se alcanzó el umbral de conocidos seguidos.
+func (s *seguidorConocidos) ver(clave string) bool {
+	if s.umbral <= 0 || len(s.conocidas) == 0 {
+		return false
+	}
+	if _, ok := s.conocidas[clave]; ok {
+		s.seguidos++
+	} else {
+		s.seguidos = 0
+	}
+	return s.seguidos >= s.umbral
+}
+
+// acumuladorListado deduplica postulaciones, entrega las nuevas en orden y aplica la parada temprana.
+type acumuladorListado struct {
+	limite      int
+	alDescubrir func(*modelos.Candidato)
+	seguidor    seguidorConocidos
+	orden       []string
+	porURL      map[string]candidatoListado
+	vistas      map[string]bool // ClaveFicha de lo ya entregado
+	parado      bool            // se alcanzó el umbral de conocidos seguidos
+}
+
+func nuevoAcumuladorListado(limite int, alDescubrir func(*modelos.Candidato), op opcionesRecorrido) *acumuladorListado {
+	return &acumuladorListado{
+		limite:      limite,
+		alDescubrir: alDescubrir,
+		seguidor:    seguidorConocidos{conocidas: op.conocidas, umbral: op.umbralParar},
+		porURL:      make(map[string]candidatoListado),
+		vistas:      make(map[string]bool),
+	}
+}
+
+func (ac *acumuladorListado) lleno() bool {
+	return ac.parado || (ac.limite > 0 && len(ac.orden) >= ac.limite)
+}
+
+func (ac *acumuladorListado) agregar(lista []candidatoListado) {
+	for _, c := range lista {
+		if ac.parado {
+			return
+		}
+		if c.URLDetalle == "" {
+			continue
+		}
+		// La misma postulación se ve en varias categorías con distinto cf: es una sola persona.
+		clave := utilidades.ClaveFicha(c.URLDetalle)
+		if ac.vistas[clave] {
+			continue
+		}
+		ac.vistas[clave] = true
+		if ac.alDescubrir != nil && ac.limite > 0 && len(ac.orden) >= ac.limite {
+			return
+		}
+		ac.porURL[c.URLDetalle] = c
+		ac.orden = append(ac.orden, c.URLDetalle)
+		if ac.alDescubrir != nil {
+			ac.alDescubrir(&modelos.Candidato{
+				Indice:     len(ac.orden),
+				Nombre:     c.Nombre,
+				URLDetalle: c.URLDetalle,
+				URLFoto:    c.FotoURL,
+			})
+		}
+		if ac.seguidor.ver(clave) {
+			ac.parado = true
+		}
+	}
+}
+
+// resultado arma la lista final con índices definitivos respetando limite.
+func (ac *acumuladorListado) resultado() []*modelos.Candidato {
+	res := make([]*modelos.Candidato, 0, len(ac.orden))
+	for i, urlDetalle := range ac.orden {
+		if ac.limite > 0 && len(res) >= ac.limite {
+			break
+		}
+		datos := ac.porURL[urlDetalle]
+		res = append(res, &modelos.Candidato{
+			Indice:     i + 1,
+			Nombre:     datos.Nombre,
+			URLDetalle: urlDetalle,
+			URLFoto:    datos.FotoURL,
+		})
+	}
+	return res
+}
+
+// paginasPorVisitar filtra los enlaces de otras páginas: ni repetidas ni de categorías cf= excluidas.
+// omitidas avisa que se dejó alguna carpeta sin leer.
+func paginasPorVisitar(otras []string, visitadas map[string]bool, permitida func(string) bool) (res []string, omitidas bool) {
+	for _, p := range otras {
+		if visitadas[normalizarURLPagina(p)] {
+			continue
+		}
+		if permitida != nil && !permitida(p) {
+			omitidas = true
+			continue
+		}
+		res = append(res, p)
+	}
+	return res, omitidas
 }
 
 // obtenerCandidatos recorre el listado de una oferta en la pestaña ses. verbose imprime avance por consola.
 // Si alDescubrir no es nil, cada candidato nuevo se entrega en cuanto aparece (también mientras se
 // hace scroll) y se respeta limite al entregarlos; el resultado devuelto sigue siendo la lista completa.
-// incompleto es verdadero si alguna página no se pudo leer o no apareció nadie.
-func (a *AgenteComputrabajo) obtenerCandidatos(ctx context.Context, ses context.Context, urlCandidatos string, limite int, verbose bool, alDescubrir func(*modelos.Candidato)) (_ []*modelos.Candidato, incompleto bool, _ error) {
+// incompleto es verdadero si alguna página no se pudo leer, no apareció nadie, hubo parada temprana
+// o se omitió alguna carpeta cf= por CategoriasPermitidas.
+// Un bloqueo del portal o una sesión expirada cortan el recorrido entero con error.
+func (a *AgenteComputrabajo) obtenerCandidatos(ctx context.Context, ses context.Context, urlCandidatos string, limite int, verbose bool, alDescubrir func(*modelos.Candidato), op opcionesRecorrido) (_ []*modelos.Candidato, incompleto bool, _ error) {
 	if verbose {
 		fmt.Printf("[*] Navegando a la oferta para extraer todos los candidatos inscritos: %s\n", urlCandidatos)
 	}
 
 	var (
-		orden     []string
-		porURL    = make(map[string]candidatoListado)
+		ac        = nuevoAcumuladorListado(limite, alDescubrir, op)
 		visitadas = make(map[string]bool)
 		cola      = []string{urlCandidatos}
 		paginas   int
 	)
 
-	agregar := func(lista []candidatoListado) {
-		for _, c := range lista {
-			if c.URLDetalle == "" {
-				continue
-			}
-			if _, ya := porURL[c.URLDetalle]; ya {
-				continue
-			}
-			if alDescubrir != nil && limite > 0 && len(orden) >= limite {
-				return
-			}
-			porURL[c.URLDetalle] = c
-			orden = append(orden, c.URLDetalle)
-			if alDescubrir != nil {
-				alDescubrir(&modelos.Candidato{
-					Indice:     len(orden),
-					Nombre:     c.Nombre,
-					URLDetalle: c.URLDetalle,
-					URLFoto:    c.FotoURL,
-				})
-			}
-		}
-	}
-
 	// extraerVisibles entrega los candidatos que ya están en el DOM (solo en modo streaming).
-	extraerVisibles := func() {
+	// Devuelve true si hay que dejar de hacer scroll por parada temprana.
+	extraerVisibles := func() bool {
 		if alDescubrir == nil {
-			return
+			return false
 		}
 		var visibles paginaCandidatos
 		if err := chromedp.Run(ses, chromedp.Evaluate(scriptExtraerCandidatos, &visibles)); err == nil {
-			agregar(visibles.Candidatos)
+			ac.agregar(visibles.Candidatos)
 		}
+		return ac.parado
 	}
 
-	for len(cola) > 0 && paginas < maxPaginasOferta {
+	for len(cola) > 0 && paginas < maxPaginasOferta && !ac.lleno() {
 		if ctx.Err() != nil {
 			return nil, true, ctx.Err()
-		}
-		if limite > 0 && len(orden) >= limite {
-			break
 		}
 
 		paginaURL := cola[0]
@@ -526,20 +869,28 @@ func (a *AgenteComputrabajo) obtenerCandidatos(ctx context.Context, ses context.
 		}
 		visitadas[clave] = true
 		paginas++
+		if paginas > 1 {
+			if err := a.limitador.Esperar(ctx, PausaPagina); err != nil {
+				return nil, true, err
+			}
+		}
 
 		var pagina paginaCandidatos
+		var incompletoPagina bool
 		err := reintentar(ctx, 2, 2*time.Second, func(int) error {
-			if err := chromedp.Run(ses,
-				chromedp.Navigate(paginaURL),
-				chromedp.WaitReady("body", chromedp.ByQuery),
-			); err != nil {
+			incompletoPagina = false
+			if err := a.navegar(ses, paginaURL); err != nil {
 				return fmt.Errorf("error al navegar a la oferta: %w", err)
 			}
 
 			// Esperar la primera fila; una oferta sin postulados simplemente devuelve lista vacía.
 			esperarCondicion(ses, `document.querySelectorAll('article.rowuser').length > 0`, 12*time.Second, 120*time.Millisecond)
+			registrarMovimiento(ctx, ses, "ct_postulados_pagina")
+			if err := a.verificarPagina(ses); err != nil {
+				return fmt.Errorf("listado de la oferta: %w", err)
+			}
 
-			a.cargarTodasLasFilas(ctx, ses, limite, extraerVisibles)
+			incompletoPagina = a.cargarTodasLasFilas(ctx, ses, limite, extraerVisibles)
 
 			if err := chromedp.Run(ses, chromedp.Evaluate(scriptExtraerCandidatos, &pagina)); err != nil {
 				return fmt.Errorf("error extrayendo candidatos del DOM: %w", err)
@@ -547,62 +898,72 @@ func (a *AgenteComputrabajo) obtenerCandidatos(ctx context.Context, ses context.
 			return nil
 		})
 		if err != nil {
-			if paginas == 1 {
-				return nil, true, err // la página principal es obligatoria
+			if paginas == 1 || esErrorPortal(err) {
+				return nil, true, err // la página principal es obligatoria; un bloqueo detiene todo
 			}
 			fmt.Printf("[!] No se pudo leer la página %s: %v\n", paginaURL, err)
 			incompleto = true
 			continue
 		}
-
-		agregar(pagina.Candidatos)
-		for _, p := range pagina.OtrasPaginas {
-			if !visitadas[normalizarURLPagina(p)] {
-				cola = append(cola, p)
-			}
+		if incompletoPagina {
+			incompleto = true
 		}
+
+		ac.agregar(pagina.Candidatos)
+		siguientes, omitidas := paginasPorVisitar(pagina.OtrasPaginas, visitadas, op.categorias)
+		if omitidas {
+			// Quien el reclutador movió a otra carpeta no se vio, pero sigue postulado: sin esto se
+			// contaría como ausente y se cerraría su postulación (ausencias_consecutivas → activa = 0).
+			incompleto = true
+		}
+		cola = append(cola, siguientes...)
+	}
+	if ac.parado || (len(cola) > 0 && (limite == 0 || len(ac.orden) < limite)) {
+		incompleto = true
 	}
 
-	resultado := make([]*modelos.Candidato, 0, len(orden))
-	for i, urlDetalle := range orden {
-		if limite > 0 && len(resultado) >= limite {
-			break
-		}
-		datos := porURL[urlDetalle]
-		resultado = append(resultado, &modelos.Candidato{
-			Indice:     i + 1,
-			Nombre:     datos.Nombre,
-			URLDetalle: urlDetalle,
-			URLFoto:    datos.FotoURL,
-		})
-	}
-
+	resultado := ac.resultado()
 	if verbose {
 		fmt.Printf("[+] Total candidatos extraídos de la oferta: %d (%d páginas)\n", len(resultado), paginas)
 	}
-	return resultado, incompleto || len(orden) == 0, nil
+	return resultado, incompleto, nil
 }
 
 // cargarTodasLasFilas hace scroll y pulsa "cargar más" hasta que el número de filas deja de crecer
-// o se alcanza el límite.
-func (a *AgenteComputrabajo) cargarTodasLasFilas(ctx context.Context, ses context.Context, limite int, alCrecer func()) {
-	contar := func() int {
+// o se alcanza el límite. Devuelve true si el listado quedó incompleto (error de scroll, clic fallido o tope de pasos).
+// alCrecer devuelve true para dejar de cargar (parada temprana).
+func (a *AgenteComputrabajo) cargarTodasLasFilas(ctx context.Context, ses context.Context, limite int, alCrecer func() bool) bool {
+	contar := func() (int, error) {
 		var n int
-		_ = chromedp.Run(ses, chromedp.Evaluate(`document.querySelectorAll('article.rowuser').length`, &n))
-		return n
+		err := chromedp.Run(ses, chromedp.Evaluate(`document.querySelectorAll('article.rowuser').length`, &n))
+		return n, err
 	}
 
-	previo := contar()
-	if alCrecer != nil {
-		alCrecer()
+	previo, err := contar()
+	if err != nil {
+		return true
+	}
+	if alCrecer != nil && alCrecer() {
+		return false
 	}
 	for paso := 0; paso < maxPasosCarga; paso++ {
-		if ctx.Err() != nil || (limite > 0 && previo >= limite) {
-			return
+		if ctx.Err() != nil {
+			return true
+		}
+		if limite > 0 && previo >= limite {
+			return false
+		}
+		// Pausa de ritmo entre cargas incrementales (no antes de la primera) para no encadenar peticiones.
+		if paso > 0 {
+			if err := a.limitador.Esperar(ctx, PausaCargaMas); err != nil {
+				return true
+			}
 		}
 
 		var clic bool
-		_ = chromedp.Run(ses, chromedp.Evaluate(scriptCargarMas, &clic))
+		if err := chromedp.Run(ses, chromedp.Evaluate(scriptCargarMas, &clic)); err != nil {
+			return true
+		}
 
 		// Se espera a que lleguen filas nuevas y se continúa en cuanto aparecen (sondeo cada 100 ms)
 		// en vez de dormir un tiempo fijo. Si no crecen, se da por terminado el listado: tras un clic
@@ -614,14 +975,26 @@ func (a *AgenteComputrabajo) cargarTodasLasFilas(ctx context.Context, ses contex
 		crecio := esperarCondicion(ses,
 			fmt.Sprintf(`document.querySelectorAll('article.rowuser').length > %d`, previo),
 			espera, 100*time.Millisecond)
-		if !crecio {
-			return
+		if clic || crecio {
+			registrarMovimiento(ctx, ses, "ct_postulados_cargar_mas")
 		}
-		previo = contar()
-		if alCrecer != nil {
-			alCrecer()
+		if !crecio {
+			if ctx.Err() != nil || clic {
+				return true
+			}
+			_, errContar := contar()
+			return errContar != nil
+		}
+		nuevo, err := contar()
+		if err != nil {
+			return true
+		}
+		previo = nuevo
+		if alCrecer != nil && alCrecer() {
+			return false
 		}
 	}
+	return !(limite > 0 && previo >= limite)
 }
 
 // datosFicha agrupa lo extraído de la ficha HTML del candidato.
@@ -748,26 +1121,58 @@ type fichaCandidato struct {
 	RutaCV  string
 }
 
-// cargarFicha abre una pestaña propia para el candidato, extrae datos, genera el PDF del perfil y
-// descarga la hoja de vida original. La pestaña se cierra si ctx se cancela.
+// cargarFicha extrae datos de la ficha del candidato, genera el PDF del perfil y descarga la hoja de
+// vida original. Usa la pestaña de fichas reutilizable (abrir y cerrar una cuesta ~2 s); si otra ficha
+// la está usando, abre una propia como antes. La pestaña se cierra si ctx se cancela o algo falla.
 func (a *AgenteComputrabajo) cargarFicha(ctx context.Context, urlDetalle, carpeta, nombreLimpio string) (*fichaCandidato, error) {
-	// Una pestaña independiente por candidato evita ERR_ABORTED por navegaciones simultáneas.
-	tabCtx, cancelTab := chromedp.NewContext(a.sesion())
-	defer cancelTab()
+	if err := a.cortacircuitos.Permitir(); err != nil {
+		return nil, err
+	}
+	if err := a.limitador.Esperar(ctx, PausaFicha); err != nil {
+		return nil, err
+	}
+
+	// Cada ficha navega en una pestaña que nadie más usa a la vez: evita ERR_ABORTED por navegaciones simultáneas.
+	var tabCtx context.Context
+	var cancelTab context.CancelFunc
+	conservar, nueva := false, false // conservar: la ficha terminó bien y dejó la pestaña en about:blank
+	if a.muFicha.TryLock() {
+		defer a.muFicha.Unlock()
+		if nueva = a.tabFicha == nil || a.tabFicha.Err() != nil; nueva {
+			a.tabFicha, a.cancelFicha = chromedp.NewContext(a.sesion())
+		}
+		tabCtx, cancelTab = a.tabFicha, a.cancelFicha
+		defer func() {
+			if !conservar {
+				cancelTab()
+			}
+		}()
+	} else {
+		tabCtx, cancelTab = chromedp.NewContext(a.sesion())
+		defer cancelTab()
+	}
 	detener := context.AfterFunc(ctx, cancelTab) // propagar la cancelación del llamador
 	defer detener()
+
+	// La primera Run de la pestaña reutilizable va sin plazo: su bucle de eventos vive lo que viva ese contexto.
+	if nueva {
+		if err := chromedp.Run(tabCtx); err != nil {
+			return nil, fmt.Errorf("error abriendo la pestaña de fichas: %w", err)
+		}
+	}
 
 	ctxTimeout, cancelTimeout := context.WithTimeout(tabCtx, 90*time.Second)
 	defer cancelTimeout()
 
+	if err := chromedp.Run(ctxTimeout, bloquearTrackers()); err != nil {
+		return nil, fmt.Errorf("error preparando la pestaña de la ficha: %w", err)
+	}
+
 	ficha := &fichaCandidato{}
 	var cookies []*network.Cookie
+	var userAgent string
 
-	err := chromedp.Run(ctxTimeout,
-		chromedp.Navigate(urlDetalle),
-		chromedp.WaitReady("body", chromedp.ByQuery),
-	)
-	if err != nil {
+	if err := a.navegar(ctxTimeout, urlDetalle); err != nil {
 		return nil, fmt.Errorf("error navegando a la ficha: %w", err)
 	}
 
@@ -775,9 +1180,14 @@ func (a *AgenteComputrabajo) cargarFicha(ctx context.Context, urlDetalle, carpet
 	esperarCondicion(ctxTimeout,
 		`document.readyState === 'complete' && (document.body.innerText || '').length > 300`,
 		10*time.Second, 250*time.Millisecond)
+	registrarMovimiento(ctx, ctxTimeout, "ct_ficha_"+nombreLimpio)
+	if err := a.verificarPagina(ctxTimeout); err != nil {
+		return nil, fmt.Errorf("ficha del candidato: %w", err)
+	}
 
-	err = chromedp.Run(ctxTimeout,
+	err := chromedp.Run(ctxTimeout,
 		chromedp.Evaluate(scriptDatosFicha, &ficha.Datos),
+		chromedp.Evaluate(`navigator.userAgent`, &userAgent),
 		chromedp.ActionFunc(func(c context.Context) error {
 			// Cookies de la sesión autenticada para descargar el archivo adjunto
 			if cks, err := network.GetCookies().Do(c); err == nil {
@@ -807,16 +1217,20 @@ func (a *AgenteComputrabajo) cargarFicha(ctx context.Context, urlDetalle, carpet
 		return nil, fmt.Errorf("la ficha del candidato llegó vacía")
 	}
 
-	// Descargar hoja de vida original (HTTP directo con cookies; fallback vía fetch en el navegador)
+	// Hoja de vida original: primero fetch dentro del Chrome autenticado (misma sesión y pila TLS);
+	// net/http solo como respaldo y nunca tras un bloqueo del portal.
 	if ficha.Datos.URLCV != "" {
-		ruta, errDesc := a.descargarArchivoOriginal(ctx, ficha.Datos.URLCV, cookies, carpeta, nombreLimpio)
-		if errDesc != nil {
+		ruta, errDesc := a.descargarCVViaBrowser(ctxTimeout, ficha.Datos.URLCV, carpeta, nombreLimpio)
+		if errDesc != nil && !esErrorPortal(errDesc) {
 			// Se conservan los dos errores: el log debe mostrar por qué falló cada vía, no solo la última.
-			errDirecto := errDesc
-			ruta, errDesc = a.descargarCVViaBrowser(ctxTimeout, ficha.Datos.URLCV, carpeta, nombreLimpio)
+			errNavegador := errDesc
+			ruta, errDesc = a.descargarArchivoOriginal(ctx, ficha.Datos.URLCV, cookies, userAgent, carpeta, nombreLimpio)
 			if errDesc != nil {
-				errDesc = fmt.Errorf("HTTP directo: %v; navegador: %w", errDirecto, errDesc)
+				errDesc = fmt.Errorf("navegador: %v; HTTP directo: %w", errNavegador, errDesc)
 			}
+		}
+		if esErrorPortal(errDesc) {
+			return nil, errDesc
 		}
 		if errDesc == nil {
 			ficha.RutaCV = ruta
@@ -825,6 +1239,9 @@ func (a *AgenteComputrabajo) cargarFicha(ctx context.Context, urlDetalle, carpet
 		}
 	}
 
+	// about:blank deja de correr el JS del portal entre fichas y garantiza que la siguiente no lea esta
+	// página si su navegación no llega; si falla (plazo vencido, pestaña colgada) la pestaña se descarta.
+	conservar = chromedp.Run(ctxTimeout, chromedp.Navigate("about:blank")) == nil && ctx.Err() == nil
 	return ficha, nil
 }
 
@@ -835,6 +1252,9 @@ func (a *AgenteComputrabajo) ExtraerDetalleCandidato(ctx context.Context, c *mod
 	var ficha *fichaCandidato
 	err := reintentar(ctx, 2, 3*time.Second, func(int) error {
 		f, err := a.cargarFicha(ctx, c.URLDetalle, carpetaCandidato, nombreLimpio)
+		if esErrorPortal(err) {
+			return permanente(err)
+		}
 		if err != nil {
 			return err
 		}
@@ -872,7 +1292,7 @@ func (a *AgenteComputrabajo) ExtraerDetalleCandidato(ctx context.Context, c *mod
 	AliasCaptura(c, "genero", "perfil") // el género se lee de esta misma ficha
 
 	c.TextoPerfil = ficha.Datos.Perfil
-	if g :=strings.TrimSpace(ficha.Datos.Gen); g != "" && c.Genero == "" {
+	if g := strings.TrimSpace(ficha.Datos.Gen); g != "" && c.Genero == "" {
 		c.Genero = g
 	}
 
@@ -1014,7 +1434,7 @@ func (a *AgenteComputrabajo) descargarCVViaBrowser(
 		(async () => {
 			try {
 				const resp = await fetch(%s, { credentials: 'include' });
-				if (!resp.ok) return { error: 'HTTP ' + resp.status };
+				if (!resp.ok) return { error: 'HTTP ' + resp.status, status: resp.status, retryAfter: resp.headers.get('retry-after') || '' };
 				const blob = await resp.blob();
 				const dataUrl = await new Promise((ok, fail) => {
 					const r = new FileReader();
@@ -1035,14 +1455,22 @@ func (a *AgenteComputrabajo) descargarCVViaBrowser(
 
 	var resultado struct {
 		Error       string `json:"error"`
+		Status      int    `json:"status"`
+		RetryAfter  string `json:"retryAfter"`
 		Base64      string `json:"base64"`
 		ContentType string `json:"contentType"`
 		Disposition string `json:"disposition"`
+	}
+	if err := a.cortacircuitos.Permitir(); err != nil {
+		return "", err
 	}
 	if err := chromedp.Run(ctx, chromedp.Evaluate(scriptFetch, &resultado, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
 		return p.WithAwaitPromise(true)
 	})); err != nil {
 		return "", fmt.Errorf("error ejecutando fetch en browser: %w", err)
+	}
+	if err := a.cortacircuitos.EvaluarRespuestaHTTP(resultado.Status, http.Header{"Retry-After": {resultado.RetryAfter}}); err != nil {
+		return "", err
 	}
 	if resultado.Error != "" {
 		return "", fmt.Errorf("error en fetch: %s", resultado.Error)
@@ -1058,39 +1486,99 @@ func (a *AgenteComputrabajo) descargarCVViaBrowser(
 	return guardarCV(cuerpo, resultado.Disposition, resultado.ContentType, carpetaDestino, nombreCandidato)
 }
 
-// descargarArchivoOriginal descarga el archivo adjunto (PDF o DOCX) usando las cookies de la sesión
-// activa de Chrome, con reintentos ante errores transitorios (5xx, 429, cortes de red).
+// cookiesParaURL deja solo las cookies de Chrome que el navegador mismo enviaría a destino y que
+// pertenecen a computrabajo.com: dominio (host exacto o sufijo con punto), ruta y Secure.
+// Un destino fuera de computrabajo.com no recibe ninguna cookie de sesión.
+func cookiesParaURL(cookies []*network.Cookie, destino *url.URL) []*http.Cookie {
+	host := strings.ToLower(destino.Hostname())
+	if !dominioComputrabajo(host) {
+		return nil
+	}
+	ruta := destino.EscapedPath()
+	if ruta == "" {
+		ruta = "/"
+	}
+	var res []*http.Cookie
+	for _, ck := range cookies {
+		dominio := strings.ToLower(ck.Domain)
+		if !dominioComputrabajo(strings.TrimPrefix(dominio, ".")) {
+			continue
+		}
+		if strings.HasPrefix(dominio, ".") {
+			if host != dominio[1:] && !strings.HasSuffix(host, dominio) {
+				continue
+			}
+		} else if host != dominio { // cookie host-only
+			continue
+		}
+		if !rutaCoincide(ruta, ck.Path) || (ck.Secure && destino.Scheme != "https") {
+			continue
+		}
+		// Sanitizar valor para asegurar compatibilidad estricta con HTTP
+		valLimpio := strings.Map(func(r rune) rune {
+			if r < 32 || r >= 127 {
+				return -1
+			}
+			return r
+		}, ck.Value)
+		if valLimpio != "" {
+			res = append(res, &http.Cookie{Name: ck.Name, Value: valLimpio})
+		}
+	}
+	return res
+}
+
+func dominioComputrabajo(host string) bool {
+	return host == "computrabajo.com" || strings.HasSuffix(host, ".computrabajo.com")
+}
+
+// rutaCoincide aplica la coincidencia de rutas de RFC 6265 §5.1.4.
+func rutaCoincide(rutaPeticion, rutaCookie string) bool {
+	if rutaCookie == "" || rutaCookie == "/" || rutaPeticion == rutaCookie {
+		return true
+	}
+	if !strings.HasPrefix(rutaPeticion, rutaCookie) {
+		return false
+	}
+	return strings.HasSuffix(rutaCookie, "/") || rutaPeticion[len(rutaCookie)] == '/'
+}
+
+// descargarArchivoOriginal es el respaldo net/http de descargarCVViaBrowser: usa solo las cookies de
+// Computrabajo aplicables a la URL y el UA real del navegador. Reintenta cortes de red y 5xx; un
+// 429/403 abre el cortacircuitos y se detiene.
 func (a *AgenteComputrabajo) descargarArchivoOriginal(
 	ctx context.Context,
 	urlDescarga string,
 	cookies []*network.Cookie,
+	userAgent string,
 	carpetaDestino string,
 	nombreCandidato string,
 ) (string, error) {
 	if urlDescarga == "" {
 		return "", fmt.Errorf("URL de descarga vacía")
 	}
+	destino, err := url.Parse(urlDescarga)
+	if err != nil || (destino.Scheme != "https" && destino.Scheme != "http") {
+		return "", fmt.Errorf("URL de descarga inválida: %q", urlDescarga)
+	}
+	if userAgent == "" {
+		userAgent = userAgentChrome
+	}
+	cookiesDestino := cookiesParaURL(cookies, destino)
 
 	var rutaFinal string
-	err := reintentar(ctx, 3, time.Second, func(int) error {
+	err = reintentar(ctx, 3, time.Second, func(int) error {
+		if err := a.cortacircuitos.Permitir(); err != nil {
+			return permanente(err)
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlDescarga, nil)
 		if err != nil {
 			return permanente(err)
 		}
-		req.Header.Set("User-Agent", userAgentChrome)
+		req.Header.Set("User-Agent", userAgent)
 		req.Header.Set("Referer", "https://empresa.co.computrabajo.com/")
-
-		for _, ck := range cookies {
-			// Sanitizar valor para asegurar compatibilidad estricta con HTTP
-			valLimpio := strings.Map(func(r rune) rune {
-				if r < 32 || r >= 127 {
-					return -1
-				}
-				return r
-			}, ck.Value)
-			if valLimpio != "" {
-				req.AddCookie(&http.Cookie{Name: ck.Name, Value: valLimpio})
-			}
+		for _, ck := range cookiesDestino {
+			req.AddCookie(ck)
 		}
 
 		resp, err := a.http.Do(req)
@@ -1099,8 +1587,11 @@ func (a *AgenteComputrabajo) descargarArchivoOriginal(
 		}
 		defer resp.Body.Close()
 
+		if err := a.cortacircuitos.EvaluarRespuestaHTTP(resp.StatusCode, resp.Header); err != nil {
+			return permanente(err)
+		}
 		switch {
-		case resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500:
+		case resp.StatusCode >= 500:
 			return fmt.Errorf("código HTTP transitorio al descargar archivo: %d", resp.StatusCode)
 		case resp.StatusCode != http.StatusOK:
 			return permanente(fmt.Errorf("código HTTP no exitoso al descargar archivo: %d", resp.StatusCode))

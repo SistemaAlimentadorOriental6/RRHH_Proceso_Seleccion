@@ -90,6 +90,11 @@ func (c *ControladorRRHH) ManejarExportarAptos(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
+	incluir := piezasAIncluir(r)
+	if incluir != nil && len(incluir) == 0 {
+		ResponderJSON(w, http.StatusBadRequest, map[string]string{"error": "Elige al menos una cosa para descargar"})
+		return
+	}
 
 	type apto struct {
 		cv       *CandidatoVacante
@@ -123,16 +128,23 @@ func (c *ControladorRRHH) ManejarExportarAptos(w http.ResponseWriter, r *http.Re
 	}
 
 	zw := abrirZip(w, fmt.Sprintf("candidatos-aptos-%s.zip", time.Now().Format("2006-01-02")))
-	tabla := crearCSV(zw, "aptos.csv", []string{"nombre", "cedula", "telefono", "correo", "vacante", "score_ia", "carpeta"})
-	if tabla == nil {
-		return
+	// ?incluir= filtra lo que entra al zip: "datos" es aptos.csv; el resto son las hojas de vida de cada persona.
+	var tabla *csv.Writer
+	if incluir == nil || incluir["datos"] {
+		if tabla = crearCSV(zw, "aptos.csv", []string{"nombre", "cedula", "telefono", "correo", "vacante", "score_ia", "carpeta"}); tabla == nil {
+			return
+		}
 	}
 	for _, a := range aptos {
 		carpeta := nombreSeguro(a.cv.Nombre) + " - " + soloDigitos(a.cv.Cedula)
-		_ = tabla.Write([]string{a.cv.Nombre, a.cv.Cedula, a.contacto.Telefono, a.contacto.Correo, a.vacante, scoreIA(a.cv), carpeta})
-		c.agregarArchivosCandidato(zw, carpeta, a.cv)
+		if tabla != nil {
+			_ = tabla.Write([]string{a.cv.Nombre, a.cv.Cedula, a.contacto.Telefono, a.contacto.Correo, a.vacante, scoreIA(a.cv), carpeta})
+		}
+		c.agregarArchivosCandidato(zw, carpeta, a.cv, incluir)
 	}
-	tabla.Flush()
+	if tabla != nil {
+		tabla.Flush()
+	}
 	if err := zw.Close(); err != nil {
 		log.Printf("[!] Exportar aptos: no se pudo cerrar el zip: %v", err)
 	}
@@ -175,6 +187,12 @@ func (c *ControladorRRHH) ManejarExportarCandidato(w http.ResponseWriter, r *htt
 		return
 	}
 
+	incluir := piezasAIncluir(r)
+	if incluir != nil && len(incluir) == 0 {
+		ResponderJSON(w, http.StatusBadRequest, map[string]string{"error": "Elige al menos una cosa para descargar"})
+		return
+	}
+
 	nombre := nombreSeguro(cv.Nombre)
 	if d := soloDigitos(cv.Cedula); d != "" {
 		nombre += " - " + d
@@ -187,6 +205,9 @@ func (c *ControladorRRHH) ManejarExportarCandidato(w http.ResponseWriter, r *htt
 		resultado = "Apto"
 	case cv.EvaluacionIdoneidad != nil && cv.EvaluacionIdoneidad.VerificacionPendiente:
 		resultado = "Verificación pendiente"
+	case cv.Omision != nil:
+		resultado = "Omitido: no se validó"
+		motivos = fmt.Sprintf("La cédula ya estaba registrada en «%s» (%s)", cv.Omision.OfertaTitulo, cv.Omision.Fecha.Format("2006-01-02"))
 	}
 	if cv.EvaluacionIdoneidad != nil {
 		motivos = strings.Join(cv.EvaluacionIdoneidad.MotivosDescarte, " · ")
@@ -198,22 +219,39 @@ func (c *ControladorRRHH) ManejarExportarCandidato(w http.ResponseWriter, r *htt
 			sintesis = ia.Dictamen
 		}
 	}
-	escribirFicha(zw, "datos.txt", [][2]string{
-		{"Nombre", cv.Nombre},
-		{"Cédula", cv.Cedula},
-		{"Teléfono", contacto.Telefono},
-		{"Correo", contacto.Correo},
-		{"Vacante", vacante},
-		{"Resultado", resultado},
-		{"Motivos de descarte", motivos},
-		{"Score IA", scoreIA(cv)},
-		{"Síntesis IA", sintesis},
-		{"Exportado", time.Now().Format("2006-01-02 15:04")},
-	})
-	c.agregarArchivosCandidato(zw, "", cv)
+	if incluir == nil || incluir["datos"] {
+		escribirFicha(zw, "datos.txt", [][2]string{
+			{"Nombre", cv.Nombre},
+			{"Cédula", cv.Cedula},
+			{"Teléfono", contacto.Telefono},
+			{"Correo", contacto.Correo},
+			{"Vacante", vacante},
+			{"Resultado", resultado},
+			{"Motivos de descarte", motivos},
+			{"Score IA", scoreIA(cv)},
+			{"Síntesis IA", sintesis},
+			{"Exportado", time.Now().Format("2006-01-02 15:04")},
+		})
+	}
+	c.agregarArchivosCandidato(zw, "", cv, incluir)
 	if err := zw.Close(); err != nil {
 		log.Printf("[!] Exportar candidato: no se pudo cerrar el zip: %v", err)
 	}
+}
+
+// piezasAIncluir lee ?incluir=datos,original,hoja,perfil; sin el parámetro devuelve nil (todo).
+func piezasAIncluir(r *http.Request) map[string]bool {
+	if !r.URL.Query().Has("incluir") {
+		return nil
+	}
+	piezas := map[string]bool{}
+	for _, p := range strings.Split(r.URL.Query().Get("incluir"), ",") {
+		switch p = strings.TrimSpace(p); p {
+		case "datos", "original", "hoja", "perfil":
+			piezas[p] = true
+		}
+	}
+	return piezas
 }
 
 func scoreIA(cv *CandidatoVacante) string {
@@ -266,16 +304,17 @@ func escribirFicha(zw *zip.Writer, nombre string, lineas [][2]string) {
 
 // agregarArchivosCandidato copia al zip las hojas de vida de la persona (original, PDF y perfil), dentro
 // de carpeta si se indica.
-func (c *ControladorRRHH) agregarArchivosCandidato(zw *zip.Writer, carpeta string, cv *CandidatoVacante) {
+// incluir (nil = todo) filtra por pieza: "original", "hoja" o "perfil".
+func (c *ControladorRRHH) agregarArchivosCandidato(zw *zip.Writer, carpeta string, cv *CandidatoVacante, incluir map[string]bool) {
 	prefijo := ""
 	if carpeta != "" {
 		prefijo = carpeta + "/"
 	}
 	copiados := map[string]bool{}
-	for _, f := range []struct{ etiqueta, ruta string }{
-		{"hoja_de_vida_original", cv.RutaCVOriginal}, {"hoja_de_vida", cv.RutaPDF}, {"perfil", cv.RutaPerfilPDF},
+	for _, f := range []struct{ clave, etiqueta, ruta string }{
+		{"original", "hoja_de_vida_original", cv.RutaCVOriginal}, {"hoja", "hoja_de_vida", cv.RutaPDF}, {"perfil", "perfil", cv.RutaPerfilPDF},
 	} {
-		if f.ruta == "" {
+		if f.ruta == "" || (incluir != nil && !incluir[f.clave]) {
 			continue
 		}
 		seguro, err := utilidades.RutaDentroDe(c.cfg.DirectorioDescargas, f.ruta)
@@ -298,6 +337,7 @@ func esAptoParaExportar(c *modelos.Candidato) bool {
 }
 
 func agregarArchivoZip(zw *zip.Writer, nombre, ruta string) error {
+	utilidades.Materializar(ruta)
 	f, err := os.Open(ruta)
 	if err != nil {
 		return err

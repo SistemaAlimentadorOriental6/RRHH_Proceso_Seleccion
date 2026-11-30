@@ -10,16 +10,14 @@ import (
 	"time"
 
 	"go-rrhh/agentes"
+	"go-rrhh/almacen"
 	"go-rrhh/modelos"
+	"go-rrhh/utilidades"
 )
 
 const (
 	// sondeoJobAutomatico es cada cuánto se mira si el análisis en curso ya terminó.
 	sondeoJobAutomatico = 3 * time.Second
-	// reintentosVacante y esperaReintentoVacante: cuántas veces y cuánto después se reintenta una vacante
-	// cuyo análisis no pudo arrancar.
-	reintentosVacante      = 3
-	esperaReintentoVacante = 3 * time.Minute
 	// reintentoPendientesPorDefecto es cada cuánto se vuelven a analizar las vacantes con candidatos que
 	// quedaron pendientes por una consulta fallida (portal caído, captcha). Antes solo se reintentaban al
 	// llegar gente nueva, y ese reintento podía no llegar nunca.
@@ -70,20 +68,24 @@ func (c *ControladorRRHH) vacanteCorreo() *ofertaConConteo {
 	return &v
 }
 
-// IniciarAutomatico arranca en segundo plano el recorrido completo, sin intervención:
-//  1. cada vacante activa de Computrabajo (todas las cuentas), una tras otra;
-//  2. en paralelo desde el inicio, el buzón: se lee cada RRHH_CORREO_CADA_MIN minutos (1 por defecto)
-//     y sus hojas de vida se analizan con el mismo flujo cuando llega alguna;
-//  3. y de ahí en adelante, con la misma frecuencia, revisa los inscritos de cada vacante de
-//     Computrabajo: solo si llegó algo nuevo lo analiza (lo ya analizado queda como está).
+// IniciarAutomatico arranca en segundo plano lo que corre 24/7, sin intervención: el buzón se lee cada
+// RRHH_CORREO_CADA_MIN minutos (1 por defecto) y sus hojas de vida se analizan cuando llega alguna; cada
+// RRHH_REINTENTO_PENDIENTES_MIN se reintentan los pendientes técnicos del correo. Computrabajo NO se toca
+// aquí: lo recorre el planificador de ventanas (08:00, 12:00 y 17:00 L-V).
 //
-// RRHH_AUTOMATICO=false lo apaga (se puede lanzar cada análisis a mano desde la pantalla).
+// RRHH_AUTOMATICO=false lo apaga (se puede lanzar cada análisis del correo a mano desde la pantalla).
 func (c *ControladorRRHH) IniciarAutomatico() {
+	if c.cfg.ComputrabajoDesactivado {
+		log.Printf("[!] Computrabajo DESACTIVADO (RRHH_COMPUTRABAJO_ACTIVO): sin vacantes del portal ni scraping; solo se buscan candidatos en el correo")
+	} else {
+		log.Printf("[*] Computrabajo activo solo en las ventanas programadas (RRHH_COMPUTRABAJO_ACTIVO=false lo desactiva)")
+	}
 	if strings.EqualFold(strings.TrimSpace(os.Getenv("RRHH_AUTOMATICO")), "false") {
 		log.Printf("[auto] Proceso automático apagado (RRHH_AUTOMATICO=false)")
 		return
 	}
-	if !c.cfg.ValidarCredenciales() && !c.cfg.CorreoActivo() {
+	if !c.cfg.CorreoActivo() {
+		log.Printf("[auto] Buzón NO vigilado: faltan CORREO_USUARIO y CORREO_CLAVE en el .env")
 		return
 	}
 	go c.cicloAutomatico()
@@ -96,95 +98,28 @@ func (c *ControladorRRHH) cicloAutomatico() {
 			log.Printf("[PANIC] proceso automático: %v", r)
 		}
 	}()
-	log.Printf("[auto] Proceso automático iniciado: primero Computrabajo, después el correo")
-
 	cada := time.Duration(enteroEnv("RRHH_CORREO_CADA_MIN", int(cadaCorreoPorDefecto/time.Minute))) * time.Minute
 	if cada <= 0 {
 		cada = cadaCorreoPorDefecto
 	}
-	// El buzón se vigila desde ya, en paralelo: no espera a que termine el recorrido inicial de Computrabajo.
-	if c.cfg.CorreoActivo() {
-		log.Printf("[auto] Vigilando el buzón %s cada %s", c.cfg.CorreoUsuario, cada)
-		go c.vigilarBuzon(ctx, cada)
-	} else {
-		log.Printf("[auto] Buzón NO vigilado: faltan CORREO_USUARIO y CORREO_CLAVE en el .env")
-	}
+	log.Printf("[auto] Vigilando el buzón %s cada %s (24/7)", c.cfg.CorreoUsuario, cada)
+	go c.vigilarBuzon(ctx, cada)
 
-	vistos := map[string]int{} // inscritos de cada vacante la última vez que se miró
-	if c.cfg.ValidarCredenciales() {
-		consulta, cancel := context.WithTimeout(ctx, timeoutVacantesComputrabajo*time.Duration(max(c.numCuentas, 1)))
-		ofertas, err := c.consultarVacantesComputrabajo(consulta, true) // con conteos: la pantalla se sirve de esta lista mientras se analiza
-		cancel()
-		if err != nil {
-			log.Printf("[auto] No se pudieron leer las vacantes de Computrabajo: %v", err)
-		}
-		for _, o := range ofertas {
-			if o.Total != nil {
-				vistos[o.ID] = *o.Total
-			}
-		}
-		var fallidas []modelos.OfertaLaboral
-		for _, o := range ofertas {
-			if ctx.Err() != nil {
-				return
-			}
-			if o.ID == agentes.IDOfertaCorreo || c.estaExcluida(o.Titulo) {
-				continue
-			}
-			log.Printf("[auto] Analizando la vacante %q (cuenta %d)", o.Titulo, o.Cuenta+1)
-			if !c.analizarYEsperar(ctx, o.OfertaLaboral) {
-				fallidas = append(fallidas, o.OfertaLaboral)
-			}
-		}
-		// Una vacante que no pudo arrancar (sesión caída, red) se reintenta después de las demás, sin
-		// repetir las que sí terminaron.
-		for intento := 1; intento <= reintentosVacante && len(fallidas) > 0 && ctx.Err() == nil; intento++ {
-			log.Printf("[auto] %d vacante(s) fallaron; reintento %d/%d en %s", len(fallidas), intento, reintentosVacante, esperaReintentoVacante)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(esperaReintentoVacante):
-			}
-			pendientes := fallidas
-			fallidas = nil
-			for _, o := range pendientes {
-				if ctx.Err() != nil {
-					return
-				}
-				if !c.analizarYEsperar(ctx, o) {
-					fallidas = append(fallidas, o)
-				}
-			}
-		}
-		for _, o := range fallidas {
-			log.Printf("[auto] La vacante %q no se pudo analizar; se puede lanzar a mano desde la pantalla", o.Titulo)
-		}
-	}
-
-	log.Printf("[auto] Revisión de novedades (correo y Computrabajo) cada %s", cada)
 	reintentoCada := time.Duration(enteroEnv("RRHH_REINTENTO_PENDIENTES_MIN", int(reintentoPendientesPorDefecto/time.Minute))) * time.Minute
 	if reintentoCada <= 0 {
 		reintentoCada = reintentoPendientesPorDefecto
 	}
-	ultimoReintento := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(cada):
+		case <-time.After(reintentoCada):
 		}
 		// Un fallo inesperado en una vuelta no debe matar la vigilancia para siempre.
-		protegido("revisión de novedades", func() {
-			// La pantalla muestra al asistente despierto mientras dura la revisión y dormido el resto del minuto.
+		protegido("reintento de pendientes del correo", func() {
 			c.cambios.emitir("revision", map[string]string{"estado": "inicio"})
 			defer c.cambios.emitir("revision", map[string]string{"estado": "fin"})
-			if c.cfg.ValidarCredenciales() {
-				c.revisarNovedadesComputrabajo(ctx, vistos)
-			}
-			if time.Since(ultimoReintento) >= reintentoCada {
-				ultimoReintento = time.Now()
-				c.reintentarPendientes(ctx)
-			}
+			c.reintentarPendientes(ctx)
 		})
 	}
 }
@@ -199,27 +134,13 @@ func protegido(nombre string, f func()) {
 	f()
 }
 
-// vigilarBuzon lee el buzón cada intervalo sin depender de que haya un análisis en curso (antes la
-// lectura esperaba a que terminara el análisis de Computrabajo, que puede tardar horas). Si llegaron
-// hojas de vida las analiza cuando le toque el turno; si ese análisis falla, lo reintenta en la
-// siguiente vuelta.
+// vigilarBuzon lee el buzón periódicamente. Al arrancar verifica CandidatosPrevios para no relanzar
+// un análisis redundante si todas las hojas guardadas ya existen en la base.
 func (c *ControladorRRHH) vigilarBuzon(ctx context.Context, cada time.Duration) {
-	porAnalizar := true // al arrancar se analiza lo que ya estuviera guardado sin analizar
+	porAnalizar := c.existenHojasCorreoSinAnalizar(ctx)
 	for {
 		protegido("vigilancia del buzón", func() {
-			revisados, guardadas, err := c.agenteCorreo().ProcesarNuevos(ctx)
-			if err != nil && ctx.Err() == nil {
-				log.Printf("[auto] Buzón: %v", err)
-			}
-			if revisados > 0 {
-				log.Printf("[auto] Buzón: %d correos nuevos revisados, %d hojas de vida", revisados, guardadas)
-			}
-			if guardadas > 0 {
-				porAnalizar = true
-			}
-			if porAnalizar && ctx.Err() == nil {
-				porAnalizar = !c.analizarYEsperar(ctx, ofertaCorreo())
-			}
+			c.cicloVigilarBuzon(ctx, &porAnalizar)
 		})
 		select {
 		case <-ctx.Done():
@@ -229,76 +150,161 @@ func (c *ControladorRRHH) vigilarBuzon(ctx context.Context, cada time.Duration) 
 	}
 }
 
-// hayPendientesTecnicos dice si algún candidato quedó pendiente por una consulta fallida: esos se
-// reintentan solos al volver a analizar la vacante. Los que esperan datos del propio candidato (pausa) no
-// cuentan: no se resuelven reintentando.
-func hayPendientesTecnicos(lista []modelos.Candidato) bool {
-	for i := range lista {
-		if lista[i].ErrorProceso != "" && !modelos.EnPausa(lista[i].EstadoProceso) {
+func (c *ControladorRRHH) cicloVigilarBuzon(ctx context.Context, porAnalizar *bool) {
+	revisados, guardadas, err := c.agenteCorreo().ProcesarNuevos(ctx)
+	if err != nil && ctx.Err() == nil {
+		log.Printf("[auto] Buzón: %v", err)
+	}
+	if revisados > 0 {
+		log.Printf("[auto] Buzón: %d correos nuevos revisados, %d hojas de vida", revisados, guardadas)
+	}
+	if guardadas > 0 {
+		*porAnalizar = true
+		if c.servicioSincronizacion != nil && c.sincDB != nil {
+			if v := c.vacanteCorreo(); v != nil {
+				_ = c.servicioSincronizacion.PersistirOfertas(context.WithoutCancel(ctx), []ofertaConConteo{*v}, false)
+			}
+		}
+	}
+	if *porAnalizar && ctx.Err() == nil {
+		*porAnalizar = !c.analizarYEsperar(ctx, ofertaCorreo())
+	}
+}
+
+func (c *ControladorRRHH) existenHojasCorreoSinAnalizar(ctx context.Context) bool {
+	hojas, err := c.agenteCorreo().HojasParaAnalizar()
+	if err != nil || len(hojas) == 0 {
+		return false
+	}
+	if c.servicioSincronizacion != nil && c.sincDB != nil {
+		if v := c.vacanteCorreo(); v != nil {
+			_ = c.servicioSincronizacion.PersistirOfertas(context.WithoutCancel(ctx), []ofertaConConteo{*v}, false)
+		}
+	}
+
+	var previos map[string]*modelos.Candidato
+	if c.pendientesDB != nil {
+		previos, err = c.pendientesDB.CandidatosPrevios(ctx, ofertaCorreo())
+		if err != nil {
+			log.Printf("[auto] Buzón: no se pudieron consultar candidatos previos en MySQL: %v", err)
+			return false
+		}
+	} else {
+		lista, errLocal := c.candidatosDeVacante(agentes.IDOfertaCorreo, agentes.TituloOfertaCorreo, false)
+		if errLocal != nil && !strings.Contains(errLocal.Error(), ErrNoEncontrado.Error()) {
+			return false
+		}
+		previos = make(map[string]*modelos.Candidato, len(lista))
+		for i := range lista {
+			if lista[i].URLDetalle != "" {
+				previos[lista[i].URLDetalle] = &lista[i]
+			}
+		}
+	}
+
+	porClave := make(map[string]bool, len(previos))
+	for u := range previos {
+		porClave[u] = true
+		if k := utilidades.ClaveFicha(u); k != "" {
+			porClave[k] = true
+		}
+	}
+	for _, h := range hojas {
+		ficha := agentes.URLFichaCorreo(h)
+		if !porClave[ficha] && !porClave[utilidades.ClaveFicha(ficha)] {
 			return true
 		}
 	}
 	return false
 }
 
-// reintentarPendientes vuelve a analizar las vacantes que tienen candidatos pendientes por una consulta
-// fallida; el análisis salta a todos los demás y solo rehace a esos.
+// hayPendientesTecnicos dice si algún candidato quedó con fallo transitorio elegible para reintento
+// (excluye pausas, datos_revision, intentos agotados y backoff aún vigente).
+func hayPendientesTecnicos(lista []modelos.Candidato) bool {
+	return hayPendientesTecnicosEn(lista, time.Now().UTC())
+}
+
+func hayPendientesTecnicosEn(lista []modelos.Candidato, ahora time.Time) bool {
+	for i := range lista {
+		c := &lista[i]
+		if c.ErrorProceso == "" || modelos.EnPausa(c.EstadoProceso) {
+			continue
+		}
+		if c.TipoErrorProceso == modelos.TipoErrorDatosRevision {
+			continue
+		}
+		if c.ReintentosTecnicos >= almacen.MaxReintentosTecnicos {
+			continue
+		}
+		if c.ProximoReintentoEn != nil && ahora.Before(*c.ProximoReintentoEn) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// reintentarPendientes vuelve a analizar el correo si tiene candidatos pendientes técnicos elegibles según
+// PostulacionesParaReintento (respetando backoff y excluyendo datos_revision). Corre 24/7, así que solo
+// toca el correo: los pendientes de Computrabajo los reintenta el barrido de cada ventana.
 func (c *ControladorRRHH) reintentarPendientes(ctx context.Context) {
-	ofertas, _ := c.ofertasEnCache()
-	hayCorreo := false
-	for _, o := range ofertas {
-		hayCorreo = hayCorreo || o.ID == agentes.IDOfertaCorreo
+	ahora := time.Now().UTC()
+	var ofertas []modelos.OfertaLaboral
+	if c.catalogoDB != nil {
+		catalogo, err := c.catalogoDB.CatalogoVacantes(ctx, false, "todos")
+		if err != nil {
+			log.Printf("[auto] Error leyendo catálogo para reintentos: %v", err)
+			return
+		}
+		for _, v := range catalogo {
+			if v.Origen == "correo" {
+				ofertas = append(ofertas, ofertaCorreo())
+				continue
+			}
+			if v.ActivaPortal && !v.Excluida {
+				ofertas = append(ofertas, modelos.OfertaLaboral{
+					ID:            v.ID,
+					Titulo:        v.Titulo,
+					URLCandidatos: v.URLCandidatos,
+					Cuenta:        v.CuentaIndice,
+				})
+			}
+		}
+	} else {
+		cache, _ := c.ofertasEnCache()
+		hayCorreo := false
+		for _, o := range cache {
+			ofertas = append(ofertas, o.OfertaLaboral)
+			hayCorreo = hayCorreo || o.ID == agentes.IDOfertaCorreo
+		}
+		if !hayCorreo && c.cfg.CorreoActivo() {
+			ofertas = append(ofertas, ofertaCorreo())
+		}
 	}
-	if !hayCorreo && c.cfg.CorreoActivo() {
-		ofertas = append(ofertas, ofertaConConteo{OfertaLaboral: ofertaCorreo()})
-	}
+
 	for _, o := range ofertas {
 		if ctx.Err() != nil || c.jobEnCursoActual() != nil {
 			return
 		}
-		if o.ID != agentes.IDOfertaCorreo && c.estaExcluida(o.Titulo) {
+		if o.ID != agentes.IDOfertaCorreo {
 			continue
 		}
-		lista, err := c.candidatosDeVacante(o.ID, o.Titulo, false)
-		if err != nil || !hayPendientesTecnicos(lista) {
+		var lista []modelos.Candidato
+		var err error
+		if c.pendientesDB != nil {
+			lista, err = c.pendientesDB.PostulacionesParaReintento(ctx, o.ID, ahora)
+		} else {
+			lista, err = c.candidatosDeVacante(o.ID, o.Titulo, false)
+		}
+		if err != nil {
+			log.Printf("[auto] Error consultando pendientes de %q: %v", o.Titulo, err)
 			continue
 		}
-		log.Printf("[auto] Vacante %q: hay candidatos pendientes por una consulta fallida; se reintentan", o.Titulo)
-		c.analizarYEsperar(ctx, o.OfertaLaboral)
-	}
-}
-
-// revisarNovedadesComputrabajo cuenta los inscritos de cada vacante y analiza las que crecieron desde
-// la última revisión; el análisis salta lo ya guardado y solo procesa a los nuevos.
-func (c *ControladorRRHH) revisarNovedadesComputrabajo(ctx context.Context, vistos map[string]int) {
-	if c.jobEnCursoActual() != nil {
-		return // el navegador está ocupado; se mira en la siguiente vuelta
-	}
-	consulta, cancel := context.WithTimeout(ctx, timeoutVacantesComputrabajo*time.Duration(max(c.numCuentas, 1)))
-	ofertas, err := c.consultarVacantesComputrabajo(consulta, true)
-	cancel()
-	if err != nil {
-		if ctx.Err() == nil {
-			log.Printf("[auto] Computrabajo: no se pudieron contar las vacantes: %v", err)
-		}
-		return
-	}
-	for _, o := range ofertas {
-		if ctx.Err() != nil {
-			return
-		}
-		if o.ID == agentes.IDOfertaCorreo || o.Total == nil || c.estaExcluida(o.Titulo) {
+		if !hayPendientesTecnicosEn(lista, ahora) {
 			continue
 		}
-		previo, conocida := vistos[o.ID]
-		vistos[o.ID] = *o.Total
-		if conocida && *o.Total <= previo {
-			continue
-		}
-		log.Printf("[auto] Vacante %q: %d inscritos (antes %d); se analizan los nuevos", o.Titulo, *o.Total, previo)
-		if !c.analizarYEsperar(ctx, o.OfertaLaboral) {
-			delete(vistos, o.ID) // no se pudo: se reintenta en la siguiente vuelta
-		}
+		log.Printf("[auto] Vacante %q: hay %d candidato(s) con fallo transitorio listo(s) para reintento", o.Titulo, len(lista))
+		c.analizarYEsperar(ctx, o)
 	}
 }
 

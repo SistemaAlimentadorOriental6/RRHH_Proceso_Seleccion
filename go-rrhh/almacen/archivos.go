@@ -1,6 +1,7 @@
 package almacen
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"go-rrhh/modelos"
 	"go-rrhh/utilidades"
@@ -132,4 +134,67 @@ func (a *Almacen) prepararArchivos(c *modelos.Candidato) []archivo {
 		salida = append(salida, archivo{id: id, tipo: it.tipo, fuente: fuente, etapa: etapa, ruta: rel, sha256: sha, bytes: n})
 	}
 	return salida
+}
+
+// claveArchivo agrupa archivos reemplazables por su rol lógico para preservar capturas previas
+// cuando una ejecución parcial o limpieza de carpeta no produce archivos nuevos en disco.
+func claveArchivo(tipo, etapa string) string {
+	if tipo == "captura" {
+		return "captura|" + strings.ToLower(strings.TrimSpace(etapa))
+	}
+	return tipo
+}
+
+// sincronizarArchivosTx realiza UPSERT por rol lógico sin borrar capturas ni soportes previos
+// ausentes en disco, evitando que Reclutados P1 o Semilleros pierdan sus evidencias en BD.
+func sincronizarArchivosTx(ctx context.Context, tx *sql.Tx, postulacion []byte, nuevos []archivo, momento time.Time) ([]byte, error) {
+	filas, err := tx.QueryContext(ctx, `SELECT id, tipo, etapa FROM archivos WHERE postulacion_id = ?`, postulacion)
+	if err != nil {
+		return nil, err
+	}
+	existentes := map[string][]byte{}
+	for filas.Next() {
+		var id []byte
+		var tipo string
+		var etapa sql.NullString
+		if err := filas.Scan(&id, &tipo, &etapa); err != nil {
+			filas.Close()
+			return nil, err
+		}
+		existentes[claveArchivo(tipo, etapa.String)] = id
+	}
+	if err := filas.Err(); err != nil {
+		filas.Close()
+		return nil, err
+	}
+	filas.Close()
+
+	var textoID []byte
+	for _, f := range nuevos {
+		clave := claveArchivo(f.tipo, f.etapa.String)
+		if idExistente, ok := existentes[clave]; ok {
+			if err := exec(ctx, tx,
+				`UPDATE archivos SET fuente_codigo = ?, etapa = ?, ruta = ?, sha256 = ?, bytes = ?, creado_en = ? WHERE id = ?`,
+				f.fuente, f.etapa, f.ruta, f.sha256, f.bytes, momento, idExistente); err != nil {
+				return nil, err
+			}
+			if f.tipo == "texto_perfil" {
+				textoID = idExistente
+			}
+			continue
+		}
+		if err := exec(ctx, tx,
+			`INSERT INTO archivos (id, postulacion_id, tipo, fuente_codigo, etapa, ruta, sha256, bytes, creado_en) VALUES (?,?,?,?,?,?,?,?,?)`,
+			f.id, postulacion, f.tipo, f.fuente, f.etapa, f.ruta, f.sha256, f.bytes, momento); err != nil {
+			return nil, err
+		}
+		existentes[clave] = f.id
+		if f.tipo == "texto_perfil" {
+			textoID = f.id
+		}
+	}
+	if textoID == nil {
+		textoID = existentes["texto_perfil"]
+	}
+	return textoID, nil
 }

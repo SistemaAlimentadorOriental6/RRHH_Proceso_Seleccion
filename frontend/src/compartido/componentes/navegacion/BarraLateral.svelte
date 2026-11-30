@@ -8,84 +8,131 @@
     UserGroupIcon,
     Briefcase01Icon,
     SparklesIcon,
-    UserIcon,
     Logout01Icon,
+    ArrowUpRight01Icon,
     WorkflowSquare10Icon,
-    Settings02Icon,
+    Calendar03Icon,
+    TaskDone01Icon,
+    Task01Icon,
+    File01Icon,
   } from "@hugeicons/core-free-icons";
   import {
     GRUPOS_NAVEGACION_SIDEBAR,
+    type RolArea,
     type SubItemNavegacion,
   } from "../../configuracion/navegacion.config";
-
-  import { onMount } from "svelte";
+  import { morphDesdeOrigen } from "../../animaciones/morphDesdeOrigen";
   import {
-    almacenRrhh,
-    veredictoDe,
-  } from "../../../dominios/candidatos/servicios/almacenAnalisis.svelte";
+    almacenContadoresNavegacion,
+    type AlmacenContadoresNavegacion,
+  } from "../../../dominios/candidatos/estado/almacenContadoresNavegacion.svelte";
 
   interface Propiedades {
     rutaActiva: string;
     nombreUsuario?: string;
     rolUsuario?: string;
+    soloPrueba?: boolean;
+    rolArea?: RolArea | null;
     alSeleccionarRuta: (item: SubItemNavegacion) => void;
     alCerrarSesion: () => void;
+    /** Solo móvil: el menú es un cajón que se abre con la hamburguesa. */
+    abiertaMovil?: boolean;
+    alCerrarMovil?: () => void;
+    contadores?: Pick<AlmacenContadoresNavegacion, "conteos" | "cargando">;
   }
 
   let {
     rutaActiva,
     nombreUsuario = "Rosa Melano",
     rolUsuario = "jajajajajajaj",
+    soloPrueba = false,
+    rolArea = null,
     alSeleccionarRuta,
     alCerrarSesion,
+    abiertaMovil = false,
+    alCerrarMovil,
+    contadores = almacenContadoresNavegacion,
   }: Propiedades = $props();
 
   let estaContraido = $state(false);
+
+  // El cajón móvil siempre se ve expandido, aunque en escritorio estuviera contraído.
+  $effect(() => {
+    if (abiertaMovil) estaContraido = false;
+  });
+
   let gruposAbiertos = $state<Record<string, boolean>>({
     candidatos: true,
+    calendario: true,
     reclutamiento: true,
-    configuracion: true,
+    pruebas: true,
+    "pruebas-pesv": true,
   });
   let menuUsuarioAbierto = $state(false);
+  let tarjetaUsuarioRef = $state<HTMLButtonElement | null>(null);
 
-  onMount(() => {
-    void almacenRrhh.asegurarVacantes();
+  const iniciales = $derived(
+    nombreUsuario
+      .split(" ")
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((parte) => parte[0])
+      .join("")
+      .toUpperCase() || "?",
+  );
+
+  // De la tarjeta del usuario sale hacia la derecha la opción de cerrar sesión; la tarjeta no se mueve.
+  const { apertura: morphApertura, cierre: morphCierre } = morphDesdeOrigen({
+    origen: () => tarjetaUsuarioRef,
+    ventana: ".ventana-usuario",
+    contenido: ".contenido-usuario",
+    mantenerOrigen: true, // la tarjeta (nombre y rol) se queda; solo sale la opción de cerrar sesión
   });
 
-  // Las sesiones se refrescan solas con los avisos del backend, así que el conteo se mantiene al día.
-  // Los totales salen de la base (resumen de cada vacante, se relee con cada aviso del backend), sin cargar
-  // a todos los candidatos. Si la vacante ya tiene candidatos en memoria (abierta o analizando en vivo),
-  // se cuentan ahí, que está más al día.
-  const conteos = $derived.by(() => {
-    const total: Record<string, number> = { "validacion-logs": 0, semillero: 0, pendientes: 0, descartados: 0 };
-    for (const v of almacenRrhh.vacantes) {
-      const completos = almacenRrhh.sesion(v.id).candidatos.filter((c) => c.fase === "completo");
-      if (completos.length === 0 && v.resumen) {
-        total["validacion-logs"] += v.resumen.aptos;
-        total.semillero += v.resumen.semilleros ?? 0;
-        total.pendientes += v.resumen.pendientes;
-        total.descartados += v.resumen.no_aptos;
-        continue;
-      }
-      for (const c of completos) {
-        const veredicto = veredictoDe(c);
-        if (veredicto === "apto") total["validacion-logs"]++;
-        else if (veredicto === "semillero") total.semillero++;
-        else if (veredicto === "pendiente") total.pendientes++;
-        else if (veredicto === "no_apto") total.descartados++;
-      }
-    }
-    return total;
+  // La cuenta de candidato no usa la API de RRHH: solo ve la prueba de conocimiento.
+  // Una cuenta de área ve solo los ítems que la nombran en visiblePara.
+  const grupos = $derived(
+    soloPrueba
+      ? GRUPOS_NAVEGACION_SIDEBAR.filter((g) => g.id === "pruebas").map((g) => ({
+          ...g,
+          subItems: g.subItems.filter((s) => s.visibleParaCandidato),
+        }))
+      : rolArea
+        ? GRUPOS_NAVEGACION_SIDEBAR.map((g) => ({
+            ...g,
+            subItems: g.subItems.filter((s) => s.visiblePara?.includes(rolArea)),
+          })).filter((g) => g.subItems.length > 0)
+        : GRUPOS_NAVEGACION_SIDEBAR,
+  );
+
+  // Contadores autoritativos derivados únicamente desde almacenContadoresNavegacion (sin precarga duplicada).
+  const conteos = $derived<Record<string, number>>({
+    ...contadores.conteos,
   });
 
   function obtenerIconoGrupo(clave: string) {
-    if (clave === "configuracion") return Settings02Icon;
+    if (clave === "calendario") return Calendar03Icon;
+    if (clave === "pruebas") return TaskDone01Icon;
+    if (clave === "pruebas-pesv") return Task01Icon;
     return clave === "reclutamiento" ? Briefcase01Icon : UserGroupIcon;
   }
 
   function obtenerIconoSubItem(clave?: string) {
-    if (clave === "configuracion") return Settings02Icon;
+    if (clave === "calendario") return Calendar03Icon;
+    if (clave === "prueba") return File01Icon;
+    if (clave === "resultados") return Task01Icon;
     return clave === "ia" ? SparklesIcon : WorkflowSquare10Icon;
+  }
+
+  // Agrupa los ítems consecutivos que comparten subgrupo, para mostrar su título como subsección.
+  function bloquesDeSubItems(items: SubItemNavegacion[]): { titulo?: string; items: SubItemNavegacion[] }[] {
+    const bloques: { titulo?: string; items: SubItemNavegacion[] }[] = [];
+    for (const item of items) {
+      const ultimo = bloques[bloques.length - 1];
+      if (ultimo && ultimo.titulo === item.subgrupo) ultimo.items.push(item);
+      else bloques.push({ titulo: item.subgrupo, items: [item] });
+    }
+    return bloques;
   }
 
   function alternarBarraLateral(): void {
@@ -105,12 +152,16 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => e.key === "Escape" && (menuUsuarioAbierto = false)}
+/>
+
 <aside
   class="barra-lateral"
   class:contraida={estaContraido}
+  class:abierta-movil={abiertaMovil}
   aria-label="Menú principal de navegación"
 >
-  <!-- Botón flotante para contraer o expandir -->
   <button
     type="button"
     class="boton-colapsar"
@@ -124,9 +175,7 @@
     />
   </button>
 
-  <!-- Bloque Superior: Marca y Navegación -->
   <div class="contenedor-superior">
-    <!-- Tarjeta de Marca -->
     <div class="tarjeta-marca" class:marca-contraida={estaContraido}>
       <div class="marca-izquierda">
         <div class="insignia-marca">
@@ -141,9 +190,8 @@
       </div>
     </div>
 
-    <!-- Lista de Grupos de Navegación -->
     <nav class="navegacion-grupos">
-      {#each GRUPOS_NAVEGACION_SIDEBAR as grupo (grupo.id)}
+      {#each grupos as grupo (grupo.id)}
         <div class="bloque-grupo">
           <button
             type="button"
@@ -181,29 +229,37 @@
 
           {#if gruposAbiertos[grupo.id] && !estaContraido}
             <div class="contenedor-submenu">
-              {#each grupo.subItems as subItem (subItem.id)}
-                {@const esActivo =
-                  rutaActiva === subItem.ruta ||
-                  rutaActiva.startsWith(`${subItem.ruta}/`)}
-                <button
-                  type="button"
-                  class="item-submenu"
-                  data-nav={subItem.id}
-                  class:item-activo={esActivo}
-                  onclick={() => alSeleccionarRuta(subItem)}
-                >
-                  <span class="icono-subitem">
-                    <HugeiconsIcon
-                      icon={obtenerIconoSubItem(subItem.icono)}
-                      size={14}
-                      strokeWidth={esActivo ? 2.2 : 1.8}
-                    />
-                  </span>
-                  <span class="texto-subitem">{subItem.etiqueta}</span>
-                  {#if subItem.id in conteos}
-                    <span class="contador-subitem">{conteos[subItem.id]}</span>
-                  {/if}
-                </button>
+              {#each bloquesDeSubItems(grupo.subItems) as bloque (bloque.titulo ?? bloque.items[0].id)}
+                {#if bloque.titulo}
+                  <span class="titulo-subgrupo">{bloque.titulo}</span>
+                {/if}
+                {#each bloque.items as subItem (subItem.id)}
+                  {@const esActivo =
+                    rutaActiva === subItem.ruta ||
+                    rutaActiva.startsWith(`${subItem.ruta}/`)}
+                  <button
+                    type="button"
+                    class="item-submenu"
+                    data-nav={subItem.id}
+                    class:item-activo={esActivo}
+                    onclick={() => {
+                      alSeleccionarRuta(subItem);
+                      alCerrarMovil?.();
+                    }}
+                  >
+                    <span class="icono-subitem">
+                      <HugeiconsIcon
+                        icon={obtenerIconoSubItem(subItem.icono)}
+                        size={14}
+                        strokeWidth={esActivo ? 2.2 : 1.8}
+                      />
+                    </span>
+                    <span class="texto-subitem">{subItem.etiqueta}</span>
+                    {#if subItem.id in conteos}
+                      <span class="contador-subitem">{conteos[subItem.id]}</span>
+                    {/if}
+                  </button>
+                {/each}
               {/each}
             </div>
           {/if}
@@ -212,59 +268,76 @@
     </nav>
   </div>
 
-  <!-- Bloque Inferior: Perfil del Reclutador y Cierre de Sesión -->
   <div class="contenedor-inferior">
     <hr class="divisor-inferior" />
 
     <div class="envoltorio-usuario">
       <button
+        bind:this={tarjetaUsuarioRef}
         type="button"
         class="tarjeta-usuario"
         class:usuario-contraido={estaContraido}
+        class:abierto={menuUsuarioAbierto}
+        aria-haspopup="dialog"
+        aria-expanded={menuUsuarioAbierto}
+        title={estaContraido ? `${nombreUsuario} · ${rolUsuario}` : ""}
         onclick={() => (menuUsuarioAbierto = !menuUsuarioAbierto)}
       >
-        <div class="avatar-usuario">
-          <HugeiconsIcon
-            icon={UserIcon}
-            size={16}
-            color="#ffffff"
-            strokeWidth={2}
-          />
-        </div>
+        <span class="avatar-usuario" aria-hidden="true">{iniciales}</span>
 
         {#if !estaContraido}
-          <div class="datos-usuario">
+          <span class="datos-usuario">
             <span class="nombre-usuario">{nombreUsuario}</span>
             <span class="rol-usuario">{rolUsuario}</span>
-          </div>
+          </span>
+          <span class="icono-chevron chevron-usuario">
+            <HugeiconsIcon icon={ChevronRightIcon} size={13} strokeWidth={2} />
+          </span>
         {/if}
       </button>
-
-      {#if menuUsuarioAbierto}
-        <div class="menu-flotante-usuario">
-          <button
-            type="button"
-            class="opcion-cerrar-sesion"
-            onclick={() => {
-              menuUsuarioAbierto = false;
-              alCerrarSesion();
-            }}
-          >
-            <HugeiconsIcon icon={Logout01Icon} size={17} strokeWidth={2} />
-            <span>Cerrar sesión</span>
-          </button>
-        </div>
-      {/if}
     </div>
+
+    {#if menuUsuarioAbierto}
+      <div class="capa-usuario" class:capa-contraida={estaContraido} in:morphApertura out:morphCierre>
+        <button
+          type="button"
+          class="tinte-usuario"
+          aria-label="Cerrar el menú de la cuenta"
+          onclick={() => (menuUsuarioAbierto = false)}
+        ></button>
+
+        <div class="ventana-usuario" role="dialog" aria-modal="true" aria-label="Cuenta">
+          <div class="contenido-usuario">
+            <button
+              type="button"
+              class="opcion-cerrar-sesion"
+              data-cascada
+              onclick={() => {
+                menuUsuarioAbierto = false;
+                alCerrarSesion();
+              }}
+            >
+              <span class="icono-cerrar-sesion"><HugeiconsIcon icon={Logout01Icon} size={17} strokeWidth={2} /></span>
+              <span class="cuerpo-cerrar-sesion">
+                <span class="etiqueta-cerrar-sesion">Cerrar sesión</span>
+                <span class="descripcion-cerrar-sesion">Salir de tu cuenta en este equipo</span>
+              </span>
+              <span class="flecha-cerrar-sesion"><HugeiconsIcon icon={ArrowUpRight01Icon} size={15} strokeWidth={2} /></span>
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
   </div>
 </aside>
 
 <style>
   .barra-lateral {
     position: relative;
-    width: 232px;
+    width: 268px;
     height: 100vh;
-    max-height: 100vh;
+    height: 100dvh;
+    max-height: 100dvh;
     background-color: #ffffff;
     border-right: 1px solid var(--color-fondo-soft);
     display: flex;
@@ -282,6 +355,28 @@
   .barra-lateral.contraida {
     width: 68px;
     padding: 14px 8px;
+  }
+
+  @media (max-width: 767px) {
+    .barra-lateral {
+      position: fixed;
+      inset: 0 auto 0 0;
+      width: 280px;
+      max-width: 85vw;
+      transform: translateX(-100%);
+      transition: transform 0.28s cubic-bezier(0.4, 0, 0.2, 1);
+      z-index: 200;
+      /* En celulares con barra inferior (gestos / iPhone) el usuario no queda tapado. */
+      padding-bottom: calc(14px + 62px + env(safe-area-inset-bottom, 0px));
+    }
+
+    .barra-lateral.abierta-movil {
+      transform: translateX(0);
+    }
+
+    .barra-lateral .boton-colapsar {
+      display: none;
+    }
   }
 
   .boton-colapsar {
@@ -377,18 +472,40 @@
     white-space: nowrap;
   }
 
-  .flecha-marca {
-    color: var(--color-texto-grey);
-    display: flex;
-    align-items: center;
-  }
-
   .navegacion-grupos {
     display: flex;
     flex-direction: column;
     gap: 4px;
     flex: 1;
     overflow-y: auto;
+    padding-right: 4px;
+    margin-right: -4px;
+    scroll-behavior: smooth;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scrollbar-color: rgba(var(--vs-primary-raw), 0.35) transparent;
+  }
+
+  .navegacion-grupos::-webkit-scrollbar {
+    width: 5px;
+  }
+
+  .navegacion-grupos::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .navegacion-grupos::-webkit-scrollbar-thumb {
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.35);
+    transition: background-color 0.2s ease;
+  }
+
+  .navegacion-grupos:hover::-webkit-scrollbar-thumb {
+    background: rgba(var(--vs-primary-raw), 0.45);
+  }
+
+  .navegacion-grupos::-webkit-scrollbar-thumb:hover {
+    background: var(--color-primario);
   }
 
   .bloque-grupo {
@@ -491,6 +608,16 @@
     flex-shrink: 0;
   }
 
+  .titulo-subgrupo {
+    margin-top: 6px;
+    padding: 0 9px;
+    font-size: 10px;
+    font-weight: 800;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--color-texto-grey);
+  }
+
   .texto-subitem {
     white-space: nowrap;
     overflow: hidden;
@@ -519,6 +646,7 @@
     flex-direction: column;
     gap: 10px;
     padding-top: 8px;
+    flex-shrink: 0;
   }
 
   .divisor-inferior {
@@ -534,9 +662,11 @@
     width: 100%;
     display: flex;
     align-items: center;
-    gap: 9px;
-    padding: 6px 8px;
-    border-radius: 12px;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 16px;
+    background-color: #f8fafc;
+    text-align: left;
     cursor: pointer;
     transition: var(--transicion-vuesax);
   }
@@ -544,17 +674,29 @@
   .tarjeta-usuario.usuario-contraido {
     justify-content: center;
     padding: 6px;
+    background-color: transparent;
   }
 
-  .tarjeta-usuario:hover {
+  .tarjeta-usuario:hover,
+  .tarjeta-usuario.abierto {
     background-color: var(--color-fondo-soft);
   }
 
+  .tarjeta-usuario:focus-visible,
+  .opcion-cerrar-sesion:focus-visible {
+    outline: 2px solid var(--color-primario);
+    outline-offset: 2px;
+  }
+
   .avatar-usuario {
-    width: 32px;
-    height: 32px;
-    border-radius: 999px;
-    background-color: var(--color-texto-dark);
+    width: 34px;
+    height: 34px;
+    border-radius: 12px;
+    background-color: rgba(var(--vs-primary-raw), 0.14);
+    color: var(--color-primario);
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.02em;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -562,58 +704,149 @@
   }
 
   .datos-usuario {
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
-    line-height: 1.25;
+    gap: 2px;
+    line-height: 1.2;
+  }
+
+  .nombre-usuario,
+  .rol-usuario {
+    max-width: 100%;
     overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .nombre-usuario {
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 800;
     color: var(--color-texto-dark);
-    white-space: nowrap;
   }
 
   .rol-usuario {
-    font-size: 8.5px;
-    font-weight: 700;
-    color: var(--color-primario);
-    white-space: nowrap;
-    margin-top: 2px;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--color-texto-grey);
   }
 
-  .menu-flotante-usuario {
-    position: absolute;
-    bottom: calc(100% + 8px);
-    left: 0;
-    right: 0;
-    background: #ffffff;
-    border-radius: 16px;
-    padding: 6px;
-    box-shadow:
-      0 20px 40px -12px rgba(15, 23, 42, 0.18),
-      0 4px 12px rgba(15, 23, 42, 0.08);
-    border: 1px solid #f1f5f9;
-    animation: modalIn 0.25s var(--curva-elastica);
+  .chevron-usuario {
+    color: #94a3b8;
+  }
+
+  /* Panel de la cuenta: nace de la tarjeta y se abre hacia la derecha de la barra. */
+  .capa-usuario {
+    position: fixed;
+    inset: 0;
+    z-index: 900;
+  }
+
+  .tinte-usuario {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    background: transparent;
+    border: none;
+    cursor: default;
+  }
+
+  .ventana-usuario {
+    position: fixed;
+    left: 282px;
+    bottom: 14px;
+    width: 252px;
+    background-color: #ffffff;
+    border-radius: 24px;
+    box-shadow: 0 16px 36px -10px rgba(15, 23, 42, 0.22);
+    overflow: hidden;
+    contain: layout paint;
+    transform-origin: 0 0;
+    will-change: width, height, transform, border-radius;
+    z-index: 910;
+  }
+
+  .capa-contraida .ventana-usuario {
+    left: 80px;
+  }
+
+  @media (max-width: 767px) {
+    /* En el cajón móvil no hay espacio a la derecha: la opción se abre justo encima de la tarjeta, que se queda a la vista. */
+    .ventana-usuario,
+    .capa-contraida .ventana-usuario {
+      left: 14px;
+      right: 14px;
+      width: auto;
+      bottom: calc(14px + 62px + env(safe-area-inset-bottom, 0px));
+    }
+  }
+
+  .contenido-usuario {
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    box-sizing: border-box;
+    transform-origin: left center;
+    will-change: transform, opacity, filter;
   }
 
   .opcion-cerrar-sesion {
     width: 100%;
-    padding: 10px 12px;
-    border-radius: 11px;
+    padding: 12px 13px;
+    border-radius: 20px;
+    background-color: #fef2f2;
     display: flex;
     align-items: center;
-    gap: 10px;
-    font-size: 12px;
-    font-weight: 600;
-    color: #ef4444;
+    gap: 12px;
+    text-align: left;
     cursor: pointer;
-    transition: var(--transicion-vuesax);
+    transition: background-color 0.2s ease;
   }
 
   .opcion-cerrar-sesion:hover {
-    background-color: rgba(239, 68, 68, 0.08);
+    background-color: #fee9e9;
+  }
+
+  .icono-cerrar-sesion {
+    width: 38px;
+    height: 38px;
+    border-radius: 13px;
+    background-color: #ffffff;
+    color: #ef4444;
+    box-shadow: 0 2px 6px rgba(239, 68, 68, 0.12);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .cuerpo-cerrar-sesion {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .etiqueta-cerrar-sesion {
+    font-size: 13px;
+    font-weight: 700;
+    color: #dc2626;
+  }
+
+  .descripcion-cerrar-sesion {
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--color-texto-grey);
+  }
+
+  .flecha-cerrar-sesion {
+    color: #f87171;
+    display: inline-flex;
+    flex-shrink: 0;
   }
 </style>

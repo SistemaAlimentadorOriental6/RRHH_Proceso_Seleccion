@@ -1,223 +1,131 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { fade, fly } from "svelte/transition";
-  import toast, { Toaster } from "svelte-french-toast";
+  import { onMount, untrack } from "svelte";
   import {
-    EVENTO_SESION_EXPIRADA,
-    servicioAutenticacionPorDefecto,
-  } from "./dominios/autenticacion/servicios/servicioAutenticacion";
+    entrarPagina,
+    salirPagina,
+  } from "./compartido/animaciones/transicionPagina";
+  import { Toaster } from "svelte-french-toast";
   import LayoutPanelPrincipal from "./compartido/layouts/LayoutPanelPrincipal.svelte";
+  import EsqueletoPanelInicial from "./compartido/componentes/EsqueletoPanelInicial.svelte";
   import {
-    GRUPOS_NAVEGACION_SIDEBAR,
     RUTA_BASE_DESCARTADOS,
-    RUTA_BASE_SEMILLERO,
-    RUTA_BASE_PENDIENTES,
-    RUTA_BASE_PARAMETROS,
     RUTA_BASE_RECLUTAMIENTO_VACANTES,
     RUTA_BASE_VALIDACION_CANDIDATOS,
-    type MigaDePan,
-    type SubItemNavegacion,
+    RUTA_BASE_VALIDACION_PERSONAL,
   } from "./compartido/configuracion/navegacion.config";
+  import { guardiaSesion } from "./compartido/estado/guardiaSesion.svelte";
+  import { enrutadorPanel, RUTA_CARGA_DOCUMENTOS } from "./compartido/estado/enrutadorPanel.svelte";
   import VistaInicioSesion from "./dominios/autenticacion/vistas/VistaInicioSesion.svelte";
-  import type { UsuarioAutenticado } from "./dominios/autenticacion/modelos/credenciales";
-  import {
-    almacenRrhh,
-    etiquetaEstadoAnalisis,
-  } from "./dominios/candidatos/servicios/almacenAnalisis.svelte";
-  import {
-    adaptarCandidato,
-    adaptarVacante,
-  } from "./dominios/candidatos/servicios/nodosEnVivo";
-  import VistaValidacionDatosCandidato from "./dominios/candidatos/vistas/VistaValidacionDatosCandidato.svelte";
+  import EsqueletoDetalleCandidato from "./dominios/candidatos/componentes/EsqueletoDetalleCandidato.svelte";
+  import { etiquetaEstadoAnalisis } from "./dominios/candidatos/dominio/evaluacionEtapas";
+  import { almacenCandidatosVacante } from "./dominios/candidatos/estado/almacenCandidatosVacante.svelte";
+  import { almacenEjecucionAnalisis } from "./dominios/candidatos/estado/almacenEjecucionAnalisis.svelte";
+  import { almacenVacantes } from "./dominios/candidatos/estado/almacenVacantes.svelte";
+  import VistaCalendarioAsistencia from "./dominios/candidatos/vistas/VistaCalendarioAsistencia.svelte";
+  import VistaDescartados from "./dominios/candidatos/vistas/VistaDescartados.svelte";
+  import VistaResultadosCandidato from "./dominios/candidatos/vistas/VistaResultadosCandidato.svelte";
   import VistaVacantesEnVivo from "./dominios/candidatos/vistas/VistaVacantesEnVivo.svelte";
   import VistaValidacionCandidatosLogs from "./dominios/candidatos/vistas/VistaValidacionCandidatosLogs.svelte";
-  import VistaResultadosCandidato from "./dominios/candidatos/vistas/VistaResultadosCandidato.svelte";
+  import VistaCargaDocumentos from "./dominios/seleccion/vistas/VistaCargaDocumentos.svelte";
+  import VistaValidacionDatosCandidato from "./dominios/candidatos/vistas/VistaValidacionDatosCandidato.svelte";
+  import { almacenAgendaContratos } from "./dominios/configuracion/servicios/almacenAgenda.svelte";
+  import VistaCalendarioCitaciones from "./dominios/configuracion/vistas/VistaCalendarioCitaciones.svelte";
+  import VistaParametrosAceptacion from "./dominios/configuracion/vistas/VistaParametrosAceptacion.svelte";
+  import VistaConsentimientoInformado from "./dominios/pruebas/vistas/VistaConsentimientoInformado.svelte";
+  import VistaPruebaConocimiento from "./dominios/pruebas/vistas/VistaPruebaConocimiento.svelte";
+  import VistaPruebaTecnicaConduccion from "./dominios/pruebas/vistas/VistaPruebaTecnicaConduccion.svelte";
+  import VistaResultadosConsentimiento from "./dominios/pruebas/vistas/VistaResultadosConsentimiento.svelte";
+  import VistaResultadosPruebaConocimiento from "./dominios/pruebas/vistas/VistaResultadosPruebaConocimiento.svelte";
   import {
     buscarCandidatoReclutamientoEnVacante,
     buscarVacanteReclutamientoPorSlug,
   } from "./dominios/reclutamiento/modelos/modelosReclutamiento";
-  import VistaParametrosAceptacion from "./dominios/configuracion/vistas/VistaParametrosAceptacion.svelte";
-  import VistaDescartados from "./dominios/candidatos/vistas/VistaDescartados.svelte";
-  import VistaVacantesReclutamiento from "./dominios/reclutamiento/vistas/VistaVacantesReclutamiento.svelte";
   import VistaDetalleVacanteReclutamiento from "./dominios/reclutamiento/vistas/VistaDetalleVacanteReclutamiento.svelte";
   import VistaExpedienteCandidatoReclutamiento from "./dominios/reclutamiento/vistas/VistaExpedienteCandidatoReclutamiento.svelte";
+  import VistaVacantesReclutamiento from "./dominios/reclutamiento/vistas/VistaVacantesReclutamiento.svelte";
+  import VistaFormularioSeleccion from "./dominios/seleccion/vistas/VistaFormularioSeleccion.svelte";
+  import VistaResultadosFormularioSeleccion from "./dominios/seleccion/vistas/VistaResultadosFormularioSeleccion.svelte";
+  import VistaDetallePersonaValidacion from "./dominios/validacionPersonal/vistas/VistaDetallePersonaValidacion.svelte";
+  import VistaValidacionPersonal from "./dominios/validacionPersonal/vistas/VistaValidacionPersonal.svelte";
 
-  // Ruta pública (sin sesión) a la que llega el candidato desde el correo.
-  const RUTA_VALIDACION_DATOS = "/validar-datos";
-
-  const itemPorDefecto = GRUPOS_NAVEGACION_SIDEBAR[0].subItems[0];
-
-  let usuarioActivo = $state<UsuarioAutenticado | null>(null);
-  let sesionVerificada = $state(false);
-  let rutaNavegador = $state<string>("/login");
-  let itemNavegacionActivo = $state<SubItemNavegacion>(itemPorDefecto);
   let totalEventosLog = $state<number>(0);
   let estadoMotor = $state<string>("Motor Orquestador Listo");
 
-  type ModuloDashboardActivo = "candidatos_validacion" | "reclutamiento" | "descartados" | "semillero" | "pendientes" | "parametros";
+  const estadoRutaSegmentada = $derived(enrutadorPanel.estadoRutaSegmentada);
 
-  /**
-   * Analiza la URL actual y extrae el módulo activo y los slugs jerárquicos:
-   * 1. Módulo Candidatos:
-   *    - /dashboard/candidatos/validacion-logs
-   *    - /dashboard/candidatos/validacion-logs/:vacanteSlug
-   *    - /dashboard/candidatos/validacion-logs/:vacanteSlug/:candidatoSlug
-   *    - /dashboard/candidatos/validacion-logs/:vacanteSlug/:candidatoSlug/resultados
-   * 2. Módulo Reclutamiento:
-   *    - /dashboard/reclutamiento/vacantes
-   *    - /dashboard/reclutamiento/vacantes/:vacanteSlug
-   *    - /dashboard/reclutamiento/vacantes/:vacanteSlug/:candidatoSlug
-   */
-  const estadoRutaSegmentada = $derived.by(() => {
-    const limpia = rutaNavegador.replace(/\/+$/, "");
-    if (!limpia.startsWith("/dashboard")) {
-      return {
-        esDashboard: false,
-        modulo: "candidatos_validacion" as ModuloDashboardActivo,
-        slugVacante: null as string | null,
-        slugCandidato: null as string | null,
-      };
-    }
-
-    if (limpia === RUTA_BASE_PARAMETROS) {
-      return {
-        esDashboard: true,
-        modulo: "parametros" as ModuloDashboardActivo,
-        slugVacante: null,
-        slugCandidato: null,
-      };
-    }
-
-    if (limpia === RUTA_BASE_DESCARTADOS || limpia === RUTA_BASE_SEMILLERO || limpia === RUTA_BASE_PENDIENTES) {
-      return {
-        esDashboard: true,
-        modulo: (limpia === RUTA_BASE_SEMILLERO
-          ? "semillero"
-          : limpia === RUTA_BASE_PENDIENTES
-            ? "pendientes"
-            : "descartados") as ModuloDashboardActivo,
-        slugVacante: null,
-        slugCandidato: null,
-      };
-    }
-
-    // Rutas de Reclutamiento
-    const prefijoReclutamiento = RUTA_BASE_RECLUTAMIENTO_VACANTES;
-    if (
-      limpia === "/dashboard/reclutamiento" ||
-      limpia === prefijoReclutamiento
-    ) {
-      return {
-        esDashboard: true,
-        modulo: "reclutamiento" as ModuloDashboardActivo,
-        slugVacante: null,
-        slugCandidato: null,
-      };
-    }
-
-    if (limpia.startsWith(`${prefijoReclutamiento}/`)) {
-      const resto = limpia.slice(prefijoReclutamiento.length + 1);
-      const partes = resto.split("/").filter(Boolean);
-      return {
-        esDashboard: true,
-        modulo: "reclutamiento" as ModuloDashboardActivo,
-        slugVacante: partes[0] ? decodeURIComponent(partes[0]) : null,
-        slugCandidato: partes[1] ? decodeURIComponent(partes[1]) : null,
-      };
-    }
-
-    // Rutas de Validación de Candidatos / Logs (n8n)
-    const prefijoCandidatos = RUTA_BASE_VALIDACION_CANDIDATOS;
-    if (limpia === "/dashboard" || limpia === prefijoCandidatos) {
-      return {
-        esDashboard: true,
-        modulo: "candidatos_validacion" as ModuloDashboardActivo,
-        slugVacante: null,
-        slugCandidato: null,
-      };
-    }
-
-    if (limpia.startsWith(`${prefijoCandidatos}/`)) {
-      const resto = limpia.slice(prefijoCandidatos.length + 1);
-      const partes = resto.split("/").filter(Boolean);
-      return {
-        esDashboard: true,
-        modulo: "candidatos_validacion" as ModuloDashboardActivo,
-        slugVacante: partes[0] ? decodeURIComponent(partes[0]) : null,
-        slugCandidato: partes[1] ? decodeURIComponent(partes[1]) : null,
-      };
-    }
-
-    return {
-      esDashboard: true,
-      modulo: "candidatos_validacion" as ModuloDashboardActivo,
-      slugVacante: null,
-      slugCandidato: null,
-    };
-  });
-
-  // Tercer segmento "resultados": la página de resultados y score del candidato (en vez del flujo).
-  const esVistaResultados = $derived(
-    estadoRutaSegmentada.modulo === "candidatos_validacion" &&
-      Boolean(estadoRutaSegmentada.slugCandidato) &&
-      /\/resultados$/.test(rutaNavegador.replace(/\/+$/, "")),
-  );
-
-  // Cambia al entrar o salir de lista, vacante o detalle de candidato (no al alternar candidato).
-  const claveVista = $derived(
-    `${estadoRutaSegmentada.modulo}|${estadoRutaSegmentada.slugVacante ?? ""}|${estadoRutaSegmentada.slugCandidato ? (esVistaResultados ? "resultados" : "detalle") : ""}`,
-  );
-
-  // Derivados del módulo Candidatos: vacantes y candidatos reales (backend Go + análisis en vivo).
-  // En esta ruta el primer segmento es el ID de la vacante en Computrabajo (el slug se repite entre
-  // vacantes) y el segundo es "<indice>-<nombre>" de la persona.
   const idVacanteRuta = $derived(
     estadoRutaSegmentada.modulo === "candidatos_validacion"
-      ? estadoRutaSegmentada.slugVacante
+      ? guardiaSesion.esCandidato
+        ? null
+        : estadoRutaSegmentada.slugVacante
       : null,
   );
 
   const vacanteEnVivo = $derived(
-    idVacanteRuta ? almacenRrhh.vacantePorId(idVacanteRuta) : undefined,
-  );
-
-  const sesionEnVivo = $derived(
-    idVacanteRuta ? almacenRrhh.sesion(idVacanteRuta) : null,
+    idVacanteRuta ? almacenVacantes.vacantePorId(idVacanteRuta) : undefined,
   );
 
   const candidatoEnVivo = $derived(
-    sesionEnVivo && estadoRutaSegmentada.slugCandidato
-      ? sesionEnVivo.porSlug(estadoRutaSegmentada.slugCandidato)
+    idVacanteRuta && estadoRutaSegmentada.slugCandidato
+      ? almacenCandidatosVacante.obtenerPorIdentificador(
+          estadoRutaSegmentada.slugCandidato,
+        )
       : undefined,
   );
 
-  const vacanteAdaptada = $derived(
-    vacanteEnVivo && sesionEnVivo
-      ? adaptarVacante(vacanteEnVivo, sesionEnVivo.candidatos)
-      : null,
+  const cargandoDetalleRuta = $derived(
+    almacenVacantes.estadoCarga === "inicial" ||
+      almacenVacantes.estadoCarga === "cargando" ||
+      (!candidatoEnVivo &&
+        (almacenCandidatosVacante.estadoCargaDetalle === "inicial" ||
+          almacenCandidatosVacante.estadoCargaDetalle === "cargando")),
   );
 
-  const candidatoAdaptado = $derived(
-    candidatoEnVivo ? adaptarCandidato(candidatoEnVivo) : null,
-  );
+  // Solo dispara catálogo y cambios SSE cuando la sesión ya fue verificada y el rol tiene permiso de panel.
+  $effect(() => {
+    if (!guardiaSesion.puedeCargarDatosPanel) return;
+    untrack(() => {
+      void almacenVacantes.asegurarCargado();
+      almacenEjecucionAnalisis.conectarCambios();
+    });
+  });
 
-  // Con la URL directa a una vacante o persona se cargan sus datos sin pasar por el listado.
+  $effect(() => {
+    const ruta = enrutadorPanel.rutaNavegador;
+    untrack(() => {
+      guardiaSesion.redirigirSiRutaNoPermitida(ruta);
+    });
+  });
+
+  // En carga directa o navegación a detalle/resultados de candidato, solicita su detalle y lista de apoyo.
   $effect(() => {
     if (
-      estadoRutaSegmentada.esDashboard &&
-      estadoRutaSegmentada.modulo === "candidatos_validacion"
+      !guardiaSesion.puedeCargarDatosPanel ||
+      !enrutadorPanel.esRutaDetalleCandidato
     ) {
-      void almacenRrhh.asegurarVacantes();
+      return;
     }
+    const alcance = idVacanteRuta;
+    const segmento = estadoRutaSegmentada.slugCandidato;
+    const vacantesListas = almacenVacantes.estadoCarga === "listo";
+    if (!alcance || !segmento) return;
+
+    untrack(() => {
+      void almacenCandidatosVacante.cargarDetalle(alcance, segmento, {
+        incluirCv: true,
+      });
+
+      if (
+        vacantesListas &&
+        almacenCandidatosVacante.alcanceId !== alcance
+      ) {
+        void almacenCandidatosVacante.cargarLista(alcance, {
+          analisisActivo: almacenEjecucionAnalisis.activo,
+        });
+      }
+    });
   });
 
-  $effect(() => {
-    if (sesionEnVivo && almacenRrhh.vacantes.length > 0) {
-      void sesionEnVivo.cargarGuardados();
-    }
-  });
-
-  // Derivados del módulo Reclutamiento (Clasificación + Score IA)
   const vacanteReclutamientoActiva = $derived.by(() => {
     if (
       estadoRutaSegmentada.modulo === "reclutamiento" &&
@@ -245,199 +153,48 @@
     return null;
   });
 
-  const migasDePanActivas = $derived.by((): MigaDePan[] => {
-    if (estadoRutaSegmentada.modulo === "reclutamiento") {
-      const migasReclutamiento: MigaDePan[] = [
-        { etiqueta: "Dashboard", ruta: RUTA_BASE_RECLUTAMIENTO_VACANTES },
-        { etiqueta: "Reclutamiento", ruta: RUTA_BASE_RECLUTAMIENTO_VACANTES },
-        {
-          etiqueta: "Vacantes y Ranking IA",
-          ruta: RUTA_BASE_RECLUTAMIENTO_VACANTES,
-        },
-      ];
-
-      if (vacanteReclutamientoActiva) {
-        migasReclutamiento.push({
-          etiqueta: vacanteReclutamientoActiva.titulo,
-          ruta: `${RUTA_BASE_RECLUTAMIENTO_VACANTES}/${vacanteReclutamientoActiva.slug}`,
-        });
-      }
-
-      if (expedienteCandidatoReclutamiento) {
-        migasReclutamiento.push({
-          etiqueta: expedienteCandidatoReclutamiento.candidato.nombreCompleto,
-        });
-      }
-
-      return migasReclutamiento;
-    }
-
-    if (estadoRutaSegmentada.modulo === "parametros") {
-      return [
-        { etiqueta: "Dashboard", ruta: RUTA_BASE_VALIDACION_CANDIDATOS },
-        { etiqueta: "Configuración", ruta: RUTA_BASE_PARAMETROS },
-        { etiqueta: "Parámetros", ruta: RUTA_BASE_PARAMETROS },
-      ];
-    }
-
-    if (["descartados", "semillero", "pendientes"].includes(estadoRutaSegmentada.modulo)) {
-      const modulo = estadoRutaSegmentada.modulo;
-      return [
-        { etiqueta: "Dashboard", ruta: RUTA_BASE_VALIDACION_CANDIDATOS },
-        { etiqueta: "Candidatos", ruta: RUTA_BASE_VALIDACION_CANDIDATOS },
-        modulo === "semillero"
-          ? { etiqueta: "Semillero", ruta: RUTA_BASE_SEMILLERO }
-          : modulo === "pendientes"
-            ? { etiqueta: "Pendientes", ruta: RUTA_BASE_PENDIENTES }
-            : { etiqueta: "Descartados", ruta: RUTA_BASE_DESCARTADOS },
-      ];
-    }
-
-    const migas: MigaDePan[] = [
-      { etiqueta: "Dashboard", ruta: RUTA_BASE_VALIDACION_CANDIDATOS },
-      { etiqueta: "Candidatos", ruta: RUTA_BASE_VALIDACION_CANDIDATOS },
-      {
-        etiqueta: "Reclutamiento",
-        ruta: RUTA_BASE_VALIDACION_CANDIDATOS,
-      },
-    ];
-
-    if (vacanteEnVivo) {
-      migas.push({
-        etiqueta: vacanteEnVivo.titulo,
-        ruta: `${RUTA_BASE_VALIDACION_CANDIDATOS}/${vacanteEnVivo.id}`,
-      });
-    }
-
-    if (candidatoEnVivo) {
-      migas.push({
-        etiqueta: esVistaResultados
-          ? `${candidatoEnVivo.nombre} — Resultados`
-          : candidatoEnVivo.nombre,
-      });
-    }
-
-    return migas;
-  });
-
-  const seccionEncabezado = $derived.by(() => {
-    if (estadoRutaSegmentada.modulo === "reclutamiento") {
-      return "Reclutamiento";
-    }
-    return itemNavegacionActivo.seccion;
-  });
-
-  const tituloEncabezado = $derived.by(() => {
-    if (estadoRutaSegmentada.modulo === "reclutamiento") {
-      if (expedienteCandidatoReclutamiento) {
-        return `Expediente — ${expedienteCandidatoReclutamiento.candidato.nombreCompleto}`;
-      }
-      if (vacanteReclutamientoActiva) {
-        return vacanteReclutamientoActiva.titulo;
-      }
-      return "Vacantes y Ranking IA";
-    }
-
-    if (candidatoEnVivo) {
-      return `${esVistaResultados ? "Resultados" : "Flujo en vivo"} — ${candidatoEnVivo.nombre}`;
-    }
-    if (vacanteEnVivo) {
-      return vacanteEnVivo.titulo;
-    }
-    return itemNavegacionActivo.etiqueta;
-  });
-
-  function sincronizarItemSidebarConRuta(ruta: string): void {
-    for (const grupo of GRUPOS_NAVEGACION_SIDEBAR) {
-      for (const sub of grupo.subItems) {
-        if (ruta.startsWith(sub.ruta)) {
-          itemNavegacionActivo = sub;
-          return;
+  const contextoMigas = $derived({
+    idVacante: vacanteEnVivo?.id ?? idVacanteRuta,
+    tituloVacante: vacanteEnVivo?.titulo ?? null,
+    nombreCandidato: candidatoEnVivo?.nombre ?? null,
+    vacanteReclutamiento: vacanteReclutamientoActiva
+      ? {
+          titulo: vacanteReclutamientoActiva.titulo,
+          slug: vacanteReclutamientoActiva.slug,
         }
-      }
-    }
-  }
+      : null,
+    nombreCandidatoReclutamiento:
+      expedienteCandidatoReclutamiento?.candidato.nombreCompleto ?? null,
+  });
 
-  function navegarHacia(nuevaRuta: string, reemplazar = false): void {
-    const rutaNormalizada =
-      nuevaRuta === "/dashboard" ? RUTA_BASE_VALIDACION_CANDIDATOS : nuevaRuta;
-    rutaNavegador = rutaNormalizada;
-    sincronizarItemSidebarConRuta(rutaNormalizada);
-    if (reemplazar) {
-      window.history.replaceState({}, "", rutaNormalizada);
-    } else {
-      window.history.pushState({}, "", rutaNormalizada);
+  const migasDePanActivas = $derived(enrutadorPanel.migasDePan(contextoMigas));
+  const seccionEncabezado = $derived(enrutadorPanel.seccionEncabezado());
+  const tituloEncabezado = $derived(
+    enrutadorPanel.tituloEncabezado(contextoMigas),
+  );
+
+  function reintentarCargaDetalle(): void {
+    const alcance = idVacanteRuta;
+    const segmento = estadoRutaSegmentada.slugCandidato;
+    if (almacenVacantes.estadoCarga === "error") {
+      void almacenVacantes.asegurarCargado();
+    }
+    if (alcance && segmento) {
+      void almacenCandidatosVacante.cargarDetalle(alcance, segmento, {
+        incluirCv: true,
+        forzar: true,
+      });
     }
   }
 
   onMount(() => {
-    const inicial = window.location.pathname;
-    if (inicial === "/dashboard") {
-      navegarHacia(RUTA_BASE_VALIDACION_CANDIDATOS, true);
-    } else if (inicial.startsWith("/dashboard")) {
-      rutaNavegador = inicial;
-      sincronizarItemSidebarConRuta(inicial);
-    } else if (inicial.startsWith(RUTA_VALIDACION_DATOS)) {
-      rutaNavegador = inicial;
-    } else {
-      rutaNavegador = "/login";
-    }
-
-    const manejarPopState = () => {
-      const actual = window.location.pathname;
-      if (actual === "/dashboard") {
-        navegarHacia(RUTA_BASE_VALIDACION_CANDIDATOS, true);
-      } else {
-        rutaNavegador = actual;
-        sincronizarItemSidebarConRuta(actual);
-      }
-    };
-
-    // La sesión vive en una cookie del servidor: se consulta antes de mostrar nada del panel.
-    const manejarSesionExpirada = () => {
-      if (usuarioActivo === null) return;
-      usuarioActivo = null;
-      navegarHacia("/login", true);
-      toast.error("Tu sesión venció. Inicia sesión de nuevo.");
-    };
-    window.addEventListener(EVENTO_SESION_EXPIRADA, manejarSesionExpirada);
-
-    if (rutaNavegador.startsWith(RUTA_VALIDACION_DATOS)) {
-      sesionVerificada = true; // página pública del candidato: no usa sesión
-    } else {
-      void servicioAutenticacionPorDefecto.obtenerSesion().then((usuario) => {
-        usuarioActivo = usuario;
-        if (!usuario && rutaNavegador.startsWith("/dashboard")) {
-          navegarHacia("/login", true);
-        } else if (usuario && !rutaNavegador.startsWith("/dashboard")) {
-          navegarHacia(RUTA_BASE_VALIDACION_CANDIDATOS, true);
-        }
-        sesionVerificada = true;
-      });
-    }
-
-    window.addEventListener("popstate", manejarPopState);
+    const limpiarEnrutador = enrutadorPanel.inicializar();
+    const limpiarGuardia = guardiaSesion.inicializar();
     return () => {
-      window.removeEventListener("popstate", manejarPopState);
-      window.removeEventListener(EVENTO_SESION_EXPIRADA, manejarSesionExpirada);
+      limpiarEnrutador();
+      limpiarGuardia();
     };
   });
-
-  function manejarIngresoExitoso(usuario: UsuarioAutenticado): void {
-    usuarioActivo = usuario;
-    navegarHacia(RUTA_BASE_VALIDACION_CANDIDATOS);
-  }
-
-  function manejarSeleccionRuta(item: SubItemNavegacion): void {
-    itemNavegacionActivo = item;
-    navegarHacia(item.ruta);
-  }
-
-  function manejarCierreSesion(): void {
-    usuarioActivo = null;
-    navegarHacia("/login");
-    void servicioAutenticacionPorDefecto.cerrarSesion();
-  }
 </script>
 
 <Toaster
@@ -448,31 +205,37 @@
   }}
 />
 
-{#if rutaNavegador.startsWith(RUTA_VALIDACION_DATOS)}
+{#if enrutadorPanel.rutaNavegador.startsWith(RUTA_CARGA_DOCUMENTOS)}
+  <VistaCargaDocumentos />
+{:else if enrutadorPanel.esRutaPublicaValidacion}
   <VistaValidacionDatosCandidato />
-{:else if !sesionVerificada}
-  <!-- Se espera la respuesta de /api/auth/yo para no mostrar el panel (ni pedir datos) sin sesión -->
+{:else if !guardiaSesion.sesionVerificada}
+  <EsqueletoPanelInicial esDashboard={estadoRutaSegmentada.esDashboard} />
 {:else if !estadoRutaSegmentada.esDashboard}
-  <VistaInicioSesion alAutenticarExitosamente={manejarIngresoExitoso} />
+  <VistaInicioSesion
+    alAutenticarExitosamente={(u) => guardiaSesion.manejarIngresoExitoso(u)}
+  />
 {:else}
   <LayoutPanelPrincipal
-    rutaActiva={rutaNavegador}
+    rutaActiva={enrutadorPanel.rutaNavegador}
     seccionActiva={seccionEncabezado}
     tituloActivo={tituloEncabezado}
     migasDePan={migasDePanActivas}
-    nombreUsuario={usuarioActivo?.nombreCompleto ?? ""}
-    rolUsuario={usuarioActivo?.cargo ?? ""}
+    nombreUsuario={guardiaSesion.usuarioActivo?.nombreCompleto ?? ""}
+    rolUsuario={guardiaSesion.usuarioActivo?.cargo ?? ""}
+    soloPrueba={guardiaSesion.esCandidato}
+    rolArea={guardiaSesion.rolArea}
     {estadoMotor}
     {totalEventosLog}
-    alCambiarRuta={manejarSeleccionRuta}
-    alNavegarMiga={(ruta) => navegarHacia(ruta)}
-    alCerrarSesion={manejarCierreSesion}
+    alCambiarRuta={(item) => enrutadorPanel.seleccionarItemNavegacion(item)}
+    alNavegarMiga={(ruta) => enrutadorPanel.navegarHacia(ruta)}
+    alCerrarSesion={() => void guardiaSesion.manejarCierreSesion()}
   >
-    {#key claveVista}
+    {#key enrutadorPanel.claveVista}
       <div
         class="transicion-vista"
-        in:fly={{ y: 12, duration: 260, delay: 140 }}
-        out:fade={{ duration: 140 }}
+        in:entrarPagina={() => enrutadorPanel.direccionPagina}
+        out:salirPagina={() => enrutadorPanel.direccionPagina}
       >
         {#if estadoRutaSegmentada.modulo === "reclutamiento"}
           {#if expedienteCandidatoReclutamiento}
@@ -480,11 +243,11 @@
               vacante={expedienteCandidatoReclutamiento.vacante}
               candidato={expedienteCandidatoReclutamiento.candidato}
               alVolverAVacante={() =>
-                navegarHacia(
+                enrutadorPanel.navegarHacia(
                   `${RUTA_BASE_RECLUTAMIENTO_VACANTES}/${expedienteCandidatoReclutamiento.vacante.slug}`,
                 )}
               alCambiarCandidatoEnVacante={(slugCand) =>
-                navegarHacia(
+                enrutadorPanel.navegarHacia(
                   `${RUTA_BASE_RECLUTAMIENTO_VACANTES}/${expedienteCandidatoReclutamiento.vacante.slug}/${slugCand}`,
                 )}
             />
@@ -492,85 +255,184 @@
             <VistaDetalleVacanteReclutamiento
               vacante={vacanteReclutamientoActiva}
               alVolverAVacantes={() =>
-                navegarHacia(RUTA_BASE_RECLUTAMIENTO_VACANTES)}
+                enrutadorPanel.navegarHacia(RUTA_BASE_RECLUTAMIENTO_VACANTES)}
               alVerExpedienteCandidato={(slugCand) =>
-                navegarHacia(
+                enrutadorPanel.navegarHacia(
                   `${RUTA_BASE_RECLUTAMIENTO_VACANTES}/${vacanteReclutamientoActiva.slug}/${slugCand}`,
                 )}
             />
           {:else}
             <VistaVacantesReclutamiento
               alEntrarAVacante={(slugVac) =>
-                navegarHacia(`${RUTA_BASE_RECLUTAMIENTO_VACANTES}/${slugVac}`)}
+                enrutadorPanel.navegarHacia(
+                  `${RUTA_BASE_RECLUTAMIENTO_VACANTES}/${slugVac}`,
+                )}
               alEntrarACandidatoDirecto={(slugVac, slugCand) =>
-                navegarHacia(
+                enrutadorPanel.navegarHacia(
                   `${RUTA_BASE_RECLUTAMIENTO_VACANTES}/${slugVac}/${slugCand}`,
                 )}
             />
           {/if}
         {:else if estadoRutaSegmentada.modulo === "parametros"}
           <VistaParametrosAceptacion />
+        {:else if estadoRutaSegmentada.modulo === "parametros_citaciones"}
+          <VistaCalendarioCitaciones />
+        {:else if estadoRutaSegmentada.modulo === "firmar_contrato"}
+          <VistaCalendarioCitaciones
+            almacenAgenda={almacenAgendaContratos}
+            titulo="Firmar contrato"
+            nota="Toca un día hábil para habilitarlo y definir la hora de asistencia."
+            conCupo={false}
+          />
+        {:else if estadoRutaSegmentada.modulo === "prueba_conocimiento"}
+          <VistaPruebaConocimiento usuario={guardiaSesion.usuarioActivo} />
+        {:else if estadoRutaSegmentada.modulo === "formulario_seleccion"}
+          <VistaFormularioSeleccion usuario={guardiaSesion.usuarioActivo} />
+        {:else if estadoRutaSegmentada.modulo === "resultados_formulario_seleccion"}
+          <VistaResultadosFormularioSeleccion />
+        {:else if estadoRutaSegmentada.modulo === "consentimiento_informado"}
+          <VistaConsentimientoInformado usuario={guardiaSesion.usuarioActivo} />
+        {:else if estadoRutaSegmentada.modulo === "resultados_consentimiento"}
+          <VistaResultadosConsentimiento />
+        {:else if estadoRutaSegmentada.modulo === "validacion_personal"}
+          {#if estadoRutaSegmentada.slugVacante && estadoRutaSegmentada.slugCandidato}
+            <VistaDetallePersonaValidacion
+              fecha={estadoRutaSegmentada.slugVacante}
+              postulacionId={estadoRutaSegmentada.slugCandidato}
+              seccion={enrutadorPanel.seccionValidacionPersonal}
+              rolArea={guardiaSesion.rolArea}
+              alVolver={() =>
+                enrutadorPanel.navegarHacia(
+                  `${RUTA_BASE_VALIDACION_PERSONAL}/${estadoRutaSegmentada.slugVacante}`,
+                )}
+              alCambiarSeccion={(slug) =>
+                enrutadorPanel.navegarHacia(
+                  `${RUTA_BASE_VALIDACION_PERSONAL}/${estadoRutaSegmentada.slugVacante}/${estadoRutaSegmentada.slugCandidato}/${slug}`,
+                )}
+            />
+          {:else}
+            <VistaValidacionPersonal
+              puedeSeleccionar={guardiaSesion.usuarioActivo?.rol === "rrhh"}
+              fechaInicial={estadoRutaSegmentada.slugVacante}
+              alAbrirPersona={(fecha, id) =>
+                enrutadorPanel.navegarHacia(
+                  `${RUTA_BASE_VALIDACION_PERSONAL}/${fecha}/${id}`,
+                )}
+            />
+          {/if}
+        {:else if estadoRutaSegmentada.modulo === "resultados_prueba_conocimiento"}
+          <VistaResultadosPruebaConocimiento />
+        {:else if estadoRutaSegmentada.modulo === "prueba_tecnica_conduccion"}
+          <VistaPruebaTecnicaConduccion />
+        {:else if estadoRutaSegmentada.modulo === "calendario_asistencia" || estadoRutaSegmentada.modulo === "calendario_firma_contrato"}
+          <VistaCalendarioAsistencia
+            modo={estadoRutaSegmentada.modulo === "calendario_firma_contrato" ? "contrato" : "asistencia"}
+            alAbrirFlujoCandidato={(idVac, slugCand) =>
+              enrutadorPanel.navegarHacia(
+                `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVac}/${slugCand}`,
+              )}
+          />
         {:else if estadoRutaSegmentada.modulo === "descartados" || estadoRutaSegmentada.modulo === "semillero" || estadoRutaSegmentada.modulo === "pendientes"}
           <VistaDescartados
             tipo={estadoRutaSegmentada.modulo}
             alAbrirFlujoCandidato={(idVac, slugCand) =>
-              navegarHacia(
+              enrutadorPanel.navegarHacia(
                 `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVac}/${slugCand}`,
               )}
             alAbrirResultadosCandidato={(idVac, slugCand) =>
-              navegarHacia(
+              enrutadorPanel.navegarHacia(
                 `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVac}/${slugCand}/resultados`,
               )}
-            alIrAReclutamiento={() => navegarHacia(RUTA_BASE_VALIDACION_CANDIDATOS)}
+            alIrAReclutamiento={() =>
+              enrutadorPanel.navegarHacia(RUTA_BASE_VALIDACION_CANDIDATOS)}
           />
-        {:else if esVistaResultados && sesionEnVivo && idVacanteRuta}
-          <VistaResultadosCandidato
-            candidato={candidatoEnVivo}
-            cargando={almacenRrhh.cargando || sesionEnVivo.cargandoGuardados}
-            alVolver={() =>
-              navegarHacia(
-                `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVacanteRuta}`,
+        {:else if enrutadorPanel.esRutaDetalleCandidato}
+          {#if enrutadorPanel.esVistaResultados}
+            <VistaResultadosCandidato
+              candidato={candidatoEnVivo}
+              cargando={cargandoDetalleRuta}
+              error={almacenCandidatosVacante.errorDetalle ??
+                almacenVacantes.error}
+              alReintentar={reintentarCargaDetalle}
+              alVolver={() =>
+                enrutadorPanel.navegarHacia(
+                  `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVacanteRuta}`,
+                )}
+              alVerFlujo={() =>
+                enrutadorPanel.navegarHacia(
+                  `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVacanteRuta}/${estadoRutaSegmentada.slugCandidato}`,
+                )}
+            />
+          {:else if cargandoDetalleRuta}
+            <EsqueletoDetalleCandidato cargando={true} />
+          {:else if candidatoEnVivo}
+            {@const vacanteIdReal =
+              candidatoEnVivo.ofertaId ||
+              vacanteEnVivo?.id ||
+              idVacanteRuta ||
+              ""}
+            {@const vacanteRuta = vacanteEnVivo?.id ?? idVacanteRuta ?? ""}
+            <VistaValidacionCandidatosLogs
+              vacanteTitulo={vacanteEnVivo?.titulo ??
+                (candidatoEnVivo.ofertaTitulo || "Vacante activa")}
+              vacanteSlug={vacanteRuta}
+              candidato={candidatoEnVivo}
+              candidatosVacante={almacenCandidatosVacante.alcanceId ===
+              idVacanteRuta
+                ? almacenCandidatosVacante.candidatos
+                : [candidatoEnVivo]}
+              analisisActivo={almacenEjecucionAnalisis.activo}
+              etiquetaEstado={etiquetaEstadoAnalisis(
+                almacenEjecucionAnalisis.estado,
               )}
-            alVerFlujo={() =>
-              navegarHacia(
-                `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVacanteRuta}/${estadoRutaSegmentada.slugCandidato}`,
-              )}
-          />
-        {:else if vacanteAdaptada && candidatoAdaptado && candidatoEnVivo && sesionEnVivo}
-          <VistaValidacionCandidatosLogs
-            vacanteActiva={vacanteAdaptada}
-            candidatoActivo={candidatoAdaptado}
-            enVivo={{
-              candidato: candidatoEnVivo,
-              analisisActivo: sesionEnVivo.activo,
-              etiquetaEstado: etiquetaEstadoAnalisis(sesionEnVivo.estado),
-              alDetenerAnalisis: () => void sesionEnVivo.detener(),
-            }}
-            alVolverAVacantes={() =>
-              navegarHacia(
-                `${RUTA_BASE_VALIDACION_CANDIDATOS}/${vacanteAdaptada.slug}`,
-              )}
-            alCambiarCandidatoEnVacante={(slugVac, slugCand) =>
-              navegarHacia(
-                `${RUTA_BASE_VALIDACION_CANDIDATOS}/${slugVac}/${slugCand}`,
-              )}
-            alActualizarContadorLogs={(c) => (totalEventosLog = c)}
-            alActualizarEstadoMotor={(e) => (estadoMotor = e)}
-          />
+              alDetenerAnalisis={() =>
+                void almacenEjecucionAnalisis.detener()}
+              alReanalizar={() =>
+                void almacenEjecucionAnalisis.reanalizarUno(
+                  vacanteIdReal,
+                  candidatoEnVivo.urlDetalle,
+                )}
+              alVolverAVacantes={() =>
+                enrutadorPanel.navegarHacia(
+                  `${RUTA_BASE_VALIDACION_CANDIDATOS}/${vacanteRuta}`,
+                )}
+              alCambiarCandidatoEnVacante={(slugVac, slugCand) =>
+                enrutadorPanel.navegarHacia(
+                  `${RUTA_BASE_VALIDACION_CANDIDATOS}/${slugVac}/${slugCand}`,
+                )}
+              alActualizarContadorLogs={(c) => (totalEventosLog = c)}
+              alActualizarEstadoMotor={(e) => (estadoMotor = e)}
+            />
+          {:else}
+            <EsqueletoDetalleCandidato
+              cargando={false}
+              error={almacenCandidatosVacante.errorDetalle ??
+                almacenVacantes.error}
+              slugCandidato={estadoRutaSegmentada.slugCandidato}
+              alReintentar={reintentarCargaDetalle}
+              alVolver={() =>
+                enrutadorPanel.navegarHacia(
+                  `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVacanteRuta ?? ""}`,
+                )}
+            />
+          {/if}
         {:else}
           <VistaVacantesEnVivo
             idVacanteFiltrada={estadoRutaSegmentada.slugVacante}
             alSeleccionarVacante={(idVac) =>
-              navegarHacia(`${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVac}`)}
+              enrutadorPanel.navegarHacia(
+                `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVac}`,
+              )}
             alVerTodasLasVacantes={() =>
-              navegarHacia(RUTA_BASE_VALIDACION_CANDIDATOS)}
-            alVerDescartados={() => navegarHacia(RUTA_BASE_DESCARTADOS)}
+              enrutadorPanel.navegarHacia(RUTA_BASE_VALIDACION_CANDIDATOS)}
+            alVerDescartados={() =>
+              enrutadorPanel.navegarHacia(RUTA_BASE_DESCARTADOS)}
             alAbrirFlujoCandidato={(idVac, slugCand) =>
-              navegarHacia(
+              enrutadorPanel.navegarHacia(
                 `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVac}/${slugCand}`,
               )}
             alAbrirResultadosCandidato={(idVac, slugCand) =>
-              navegarHacia(
+              enrutadorPanel.navegarHacia(
                 `${RUTA_BASE_VALIDACION_CANDIDATOS}/${idVac}/${slugCand}/resultados`,
               )}
           />
@@ -581,7 +443,6 @@
 {/if}
 
 <style>
-  /* Las vistas entrante y saliente se apilan en la misma celda para evitar saltos de layout. */
   :global(.contenido-vista) {
     display: grid !important;
     grid-template-columns: minmax(0, 1fr);

@@ -24,10 +24,21 @@ type Mensaje struct {
 	Cuerpo  string
 	// HTML es opcional: si viene, el correo sale multipart con Cuerpo como alternativa en texto plano.
 	HTML string
+	// Adjuntos solo aplica al correo.
+	Adjuntos []Adjunto
 
 	// Solo canales de plantilla (WhatsApp): nombre de la plantilla aprobada y variables nombradas del cuerpo.
+	// Sin Plantilla, WhatsApp envía Cuerpo como texto libre (solo dentro de las 24 h desde el último mensaje de la persona).
 	Plantilla string
 	Variables map[string]string
+	// ImagenEncabezado es la URL pública de la imagen si la plantilla tiene encabezado de imagen.
+	ImagenEncabezado string
+	// SufijoBotonURL es lo que se añade a la URL dinámica del botón "Ir al sitio web" de la plantilla (su {{1}}).
+	SufijoBotonURL string
+	// Idioma de la plantilla si no es el de la configuración (la de "no asistiré" está registrada en inglés).
+	Idioma string
+	// Botones de respuesta rápida: cada payload vuelve en el aviso cuando la persona pulsa ese botón.
+	Botones []string
 }
 
 // Notificador entrega un mensaje por un canal concreto.
@@ -48,6 +59,12 @@ type ConfigSMTP struct {
 // con cola si el volumen crece.
 type SMTP struct {
 	cfg ConfigSMTP
+}
+
+// Adjunto es un archivo que viaja con el correo.
+type Adjunto struct {
+	Nombre, Tipo string
+	Datos        []byte
 }
 
 func NuevoSMTP(cfg ConfigSMTP) *SMTP {
@@ -94,6 +111,11 @@ func (s *SMTP) Enviar(ctx context.Context, m Mensaje) error {
 	idMensaje := fmt.Sprintf("<%d.%x%s>", time.Now().UnixNano(), aleatorio, remitente.Address[strings.LastIndex(remitente.Address, "@"):])
 	msg.WriteString("Message-ID: " + idMensaje + "\r\nDate: " + time.Now().Format(time.RFC1123Z) + "\r\n")
 	msg.WriteString("MIME-Version: 1.0\r\n")
+	const limiteMixto = "=_rrhh_mix_boundary"
+	if len(m.Adjuntos) > 0 {
+		// El cuerpo es la primera parte del sobre mixto y detrás va un archivo por parte.
+		msg.WriteString("Content-Type: multipart/mixed; boundary=\"" + limiteMixto + "\"\r\n\r\n--" + limiteMixto + "\r\n")
+	}
 	if m.HTML == "" {
 		msg.WriteString("Content-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: base64\r\n\r\n")
 		escribirBase64(&msg, m.Cuerpo)
@@ -105,6 +127,16 @@ func (s *SMTP) Enviar(ctx context.Context, m Mensaje) error {
 			escribirBase64(&msg, p.contenido)
 		}
 		msg.WriteString("--" + limite + "--\r\n")
+	}
+	if len(m.Adjuntos) > 0 {
+		for _, a := range m.Adjuntos {
+			msg.WriteString("--" + limiteMixto + "\r\n")
+			msg.WriteString("Content-Type: " + mime.FormatMediaType(a.Tipo, map[string]string{"name": a.Nombre}) + "\r\n")
+			msg.WriteString("Content-Disposition: " + mime.FormatMediaType("attachment", map[string]string{"filename": a.Nombre}) + "\r\n")
+			msg.WriteString("Content-Transfer-Encoding: base64\r\n\r\n")
+			escribirBase64(&msg, string(a.Datos))
+		}
+		msg.WriteString("--" + limiteMixto + "--\r\n")
 	}
 
 	var auth smtp.Auth

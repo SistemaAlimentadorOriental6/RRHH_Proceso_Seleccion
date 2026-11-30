@@ -54,22 +54,68 @@ type Candidato struct {
 	EvaluacionIA *EvaluacionIA `json:"evaluacion_ia,omitempty"`
 
 	// ErrorProceso se llena cuando el candidato no pudo analizarse por completo (ficha ilegible o
-	// consulta externa caída). Un candidato con error se reprocesa en el siguiente análisis.
-	ErrorProceso string `json:"error_proceso,omitempty"`
+	// consulta externa caída). Un candidato con error transitorio se reintenta según backoff.
+	ErrorProceso     string     `json:"error_proceso,omitempty"`
+	TipoErrorProceso string     `json:"tipo_error_proceso,omitempty"` // transitorio | datos_revision
+	ReintentosTecnicos int      `json:"reintentos_tecnicos,omitempty"`
+	ProximoReintentoEn *time.Time `json:"proximo_reintento_en,omitempty"`
+
+	// Identidad estable y contexto multi-vacante para vistas v2 y deduplicación en grupos.
+	IdentidadEstable         string                   `json:"identidad_estable,omitempty"`
+	PostulacionID            string                   `json:"postulacion_id,omitempty"`
+	PersonaID                string                   `json:"persona_id,omitempty"`
+	OfertaID                 string                   `json:"oferta_id,omitempty"`
+	OfertaTitulo             string                   `json:"oferta_titulo,omitempty"`
+	Origen                   string                   `json:"origen,omitempty"`
+	SlugUnico                string                   `json:"slug_unico,omitempty"`
+	OrigenValidaciones       string                   `json:"origen_validaciones,omitempty"`
+	PostulacionesRelacionadas []PostulacionRelacionada `json:"postulaciones_relacionadas,omitempty"`
+
+	// Omision viene cuando no se consultó nada porque la cédula ya estaba registrada.
+	Omision *Omision `json:"omision,omitempty"`
 
 	// EstadoProceso dice en qué punto quedó el candidato cuando su análisis está en pausa o recién
 	// se reanudó (esperando_datos, sin_contacto, datos_recibidos, solicitud_vencida,
 	// identidad_en_revision). Vacío si el análisis siguió su curso normal.
 	EstadoProceso string `json:"estado_proceso,omitempty"`
-	// PostulacionID identifica al candidato en la base de datos (UUID).
-	PostulacionID string `json:"postulacion_id,omitempty"`
 	// Edad se calcula a partir de la fecha de nacimiento que declaró el candidato; la fecha no se expone.
 	Edad int `json:"edad,omitempty"`
 	// IntentosCedula son los métodos con los que se buscó la cédula (no se guardan en el JSON).
 	IntentosCedula []IntentoCedula `json:"-"`
 	// Reglas son las reglas con las que se está evaluando a esta persona; se fijan al empezar su análisis.
 	Reglas *ReglasIdoneidad `json:"-"`
+	// OrigenReusoValidaciones relaciona fuente -> validacion_id de origen cuando se reutilizó cross-vacante.
+	OrigenReusoValidaciones map[string]string `json:"-"`
 }
+
+// Motivos por los que una postulación no consulta ninguna fuente: la cédula ya pasó por el sistema.
+const (
+	OmisionPostulacionPrevia = "postulacion_previa"  // ya se postuló antes y esa postulación sigue sin dictamen
+	OmisionValidacionPrevia  = "validacion_previa"   // ya tiene dictamen
+	OmisionValidacionEnCurso = "validacion_en_curso" // otra entrada la está validando y aún no la guarda
+)
+
+// Omision dice por qué no se validó a la persona y cuál es la postulación de referencia.
+type Omision struct {
+	Motivo        string    `json:"motivo"`
+	Fecha         time.Time `json:"fecha"`
+	PostulacionID string    `json:"postulacion_id,omitempty"`
+	OfertaTitulo  string    `json:"oferta_titulo,omitempty"`
+	// Propia: quien pregunta es la misma postulación original, ya terminada; no se guarda nada encima.
+	Propia bool `json:"-"`
+}
+
+// Clasificación de errores de proceso para evitar bucles infinitos de reintentos.
+const (
+	TipoErrorTransitorio   = "transitorio"
+	TipoErrorDatosRevision = "datos_revision"
+)
+
+// Textos de error_proceso que el sistema vuelve a leer.
+const (
+	PrefijoSinConfirmar = "identidad sin confirmar: " // el reintento debe comparar el nombre con ADRES
+	ErrorInterrumpido   = "el análisis se interrumpió antes de terminar"
+)
 
 // Estados de un candidato cuyo análisis está en pausa o se reanuda por falta de datos.
 const (

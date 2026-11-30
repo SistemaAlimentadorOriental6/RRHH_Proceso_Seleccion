@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"go-rrhh/agentes"
+	"go-rrhh/almacen"
 	"go-rrhh/configuracion"
 	"go-rrhh/modelos"
 	"go-rrhh/notificaciones"
@@ -54,6 +55,13 @@ type ControladorRRHH struct {
 	agenteIA    *agentes.AgenteIA
 	notificador notificaciones.Notificador // canal de correo; los tests lo reemplazan
 	whatsapp    notificaciones.Notificador // canal de WhatsApp; los tests lo reemplazan
+	// correoExamenes envía por la cuenta SMTP de exámenes médicos (CORREO_EXAMANES_MEDICOS_SMTP_*); los tests lo reemplazan.
+	correoExamenes notificaciones.Notificador
+	// envioSIES24 / muLoteSIES24 / reloj: lote diario a SIES24 (lote_sies24.go); reloj nil = time.Now.
+	envioSIES24  envioSIES24Base
+	muLoteSIES24 sync.Mutex
+	reloj        func() time.Time
+	plantillas   *notificaciones.PlantillasMeta // definiciones reales de las plantillas, leídas de Meta (conversación)
 
 	// base es el contexto de vida del servidor: las evaluaciones en segundo plano lo heredan y se
 	// cancelan al apagar el servidor (no dependen de la conexión HTTP que las inició).
@@ -63,15 +71,30 @@ type ControladorRRHH struct {
 	muEval sync.Mutex
 	eval   EstadoEvaluacion
 
-	// Computrabajo en vivo: el agente se crea al primer uso (arranca Chrome) y se serializa con semCT.
+	// Computrabajo: el agente se crea al primer uso (arranca Chrome) y se serializa con semComputrabajo.
 	// Hay un solo navegador abierto a la vez: el de la cuenta cuentaCT (ver fuenteComputrabajo).
 	fabricaOfertas func(cuenta int) FuenteOfertas
 	numCuentas     int
 	ofertasCT      FuenteOfertas
 	cuentaCT       int
-	semCT          chan struct{}
-	refrescandoCT  atomic.Bool    // hay un refresco de la lista de vacantes en segundo plano
-	refrescos      sync.WaitGroup // refrescos en curso (Detener los espera)
+	// semComputrabajo protege solo el navegador del portal; semValidadores protege ADRES, los demás
+	// validadores y el renderizador global. Orden de toma: primero semComputrabajo, luego semValidadores.
+	semComputrabajo chan struct{}
+	semValidadores  chan struct{}
+	// cuentaUsoCT/usoCT: con qué cuenta se usó el portal por última vez y cuándo, para pausar al cambiar de
+	// cuenta venga de donde venga (cola, vacante suelta, sincronización o barrido). esperarCT: pruebas.
+	muUsoCT     sync.Mutex
+	cuentaUsoCT int
+	usoCT       time.Time
+	esperarCT   func(ctx context.Context, d time.Duration) bool
+	// cortacircuitosCT, uno por cuenta: sobrevive a recrear Chrome y se reinicia al empezar cada ventana.
+	cortacircuitosCT []agentes.CortacircuitosPortal
+	// politica decide cuándo se entra a Computrabajo; ejecucionProgramada la marca el planificador.
+	politica            PoliticaAccesoPortal
+	ejecucionProgramada atomic.Bool
+	corridas            RepositorioCorridasProgramadas // nil sin base de datos
+	lectorCorridas      LectorCorridasProgramadas
+	refrescos           sync.WaitGroup // tareas de fondo en curso (Detener las espera)
 
 	// Buzón de hojas de vida (se crea al primer uso). Ver correo.go.
 	muCorreo sync.Mutex
@@ -101,10 +124,52 @@ type ControladorRRHH struct {
 	cambios     *difusor      // avisa a las pantallas abiertas cuando el flujo avanza (cambios.go)
 
 	// Inicio de sesión (nil sin base de datos: la API queda abierta). Ver autenticacion.go.
-	sesiones       sesionesBase
-	parametros     parametrosBase // parámetros de aceptación (parametros.go)
-	sesionesVistas sesionesVistas // sesiones ya validadas, por unos segundos (autenticacion.go)
-	limiteLogin    *limitadorIP
+	sesiones                   sesionesBase
+	parametros                 parametrosBase             // parámetros de aceptación (parametros.go)
+	agenda                     agendaBase                 // calendario de citaciones (agenda.go)
+	asistencia                 asistenciaBase             // quiénes confirmaron su cita (asistencia.go)
+	citadosContrato            citadosContratoBase        // citados a firma de contrato (asistencia.go)
+	citaciones                 citacionesBase             // citaciones a entrevista por WhatsApp con n8n (citaciones.go)
+	pruebas                    pruebasBase                // prueba de conocimiento de las cuentas de candidato (prueba_conocimiento.go)
+	pruebasConduccion          pruebaConduccionBase       // formato de la prueba técnica de conducción (prueba_conduccion.go)
+	datosCandidato             datosCandidatoBase         // datos de la cuenta de candidato para el formulario de selección (candidato.go)
+	formularios                formularioSeleccionBase    // formulario de selección (formulario_seleccion.go)
+	fisioterapeuta             fisioterapeutaBase         // dictamen del fisioterapeuta (fisioterapeuta.go)
+	valoracionPrueba           valoracionPruebaBase       // dictamen y observación de conocimiento y técnica (valoracion_prueba.go)
+	colaExamenes               colaExamenesBase           // cola de la notificación de exámenes médicos (cola_examenes.go)
+	ritmoOnce                  sync.Once                  // crea ritmoCompartido una sola vez
+	ritmoCompartido            *trabajadorExamenes        // worker cuyo ritmo (≥1 s entre mensajes) comparten las dos colas
+	colaNotif                  colaNotificacionesBase     // cadena documentos → firma de contrato tras la validación SST (cola_notificaciones.go)
+	colaCorreo                 colaCorreoBase             // correo Predilabor con el PDF psicosensométrico (cola_correo_predilabor.go)
+	admisibles                 admisiblesBase             // lote de admisibles SIES24 para filtrar a SST (habilitacion_area.go)
+	avances                    avancesBase                // lo ya registrado por cada área, para las pestañas de la lista (mi_parte.go)
+	estudioSeguridad           estudioSeguridadBase       // resultado del SIES24 por persona (estudio_seguridad.go)
+	validacionSST              validacionSSTBase          // resultado de la validación SST por persona (validacion_sst.go)
+	documentos                 documentosBase             // PDF que carga cada persona (documentos_candidato.go)
+	nube                       almacenArchivos            // bucket de S3 de esos PDF; nil: se guardan en disco
+	psicosensometrica          psicosensometricaBase      // prueba psicosensométrica registrada en SIMA (psicosensometrica.go)
+	validacion                 validacionBase             // personas confirmadas y estado de sus etapas (validacion_personal.go)
+	consentimientos            consentimientoBase         // consentimiento informado firmado (consentimiento.go)
+	generadorPDFConsentimiento generadorPDFConsentimiento // conversión de FT-RH-04 a PDF; nil usa LibreOffice
+	muConsentimiento           sync.Mutex
+	servicioConsentimientos    *ServicioConsentimiento
+	agenteSima                 *agentes.AgenteSima
+	contactos                  contactoBase   // celular guardado de cada postulación
+	sesionesVistas             sesionesVistas // sesiones ya validadas, por unos segundos (autenticacion.go)
+	limiteLogin                *limitadorIP
+
+	// Interfaces segregadas de lectura/escritura MySQL y servicios SOLID de la API v2.
+	catalogoDB             CatalogoVacantesDB
+	sincDB                 SincronizadorCatalogoDB
+	lectorAlcanceDB        LectorCandidatosAlcanceDB
+	trabajosDB             AlmacenTrabajosAnalisisDB
+	pendientesDB           LectorPendientesReintentoDB
+	rankingDB              RepositorioRankingDB
+	servicioVacantes       *ServicioVacantes
+	servicioSincronizacion *ServicioSincronizacion
+	servicioCandidatos     *ServicioCandidatos
+	servicioAnalisis       *ServicioAnalisis
+	controladoresV2        *ControladoresV2
 }
 
 // NuevoControladorRRHH instancia el controlador HTTP con sus dependencias inyectadas.
@@ -115,22 +180,27 @@ func NuevoControladorRRHH(cfg *configuracion.Configuracion, repo RepositorioCand
 		cfg:         cfg,
 		repositorio: repo,
 		agenteIA:    agentes.NuevoAgenteIA(cfg, modeloIA), // un solo cliente HTTP reutilizado
+		agenteSima:  agentes.NuevoAgenteSima(cfg),
 		notificador: notificaciones.NuevoSMTP(notificaciones.ConfigSMTP{
 			Host: cfg.SMTPHost, Puerto: cfg.SMTPPuerto, Usuario: cfg.SMTPUsuario, Clave: cfg.SMTPClave, Remitente: cfg.SMTPRemitente,
 		}),
-		whatsapp:    notificaciones.NuevoWhatsApp(notificaciones.ConfigWhatsApp{URL: cfg.WhatsAppURL, Token: cfg.WhatsAppToken}),
-		base:        base,
-		cancelBase:  cancel,
-		eval:        EstadoEvaluacion{Estado: "inactiva"},
-		semCT:       make(chan struct{}, 1),
-		limite:      nuevoLimitadorIP(60, time.Minute),
-		limiteLogin: nuevoLimitadorIP(10, time.Minute),
-		despertar:   make(chan struct{}, 1),
-		cambios:     nuevoDifusor(),
-		numCuentas:  len(cuentas),
-		fabricaOfertas: func(cuenta int) FuenteOfertas {
-			return agentes.NuevoAgenteComputrabajo(cuentas[cuenta])
-		},
+		correoExamenes: notificaciones.NuevoSMTP(notificaciones.ConfigSMTP{
+			Host: cfg.ExamenesHost, Puerto: cfg.ExamenesPuerto, Usuario: cfg.ExamenesUsuario, Clave: cfg.ExamenesClave, Remitente: cfg.ExamenesUsuario,
+		}),
+		whatsapp:        notificaciones.NuevoWhatsApp(notificaciones.ConfigWhatsApp{URL: cfg.WhatsAppURL, Token: cfg.WhatsAppToken}),
+		plantillas:      notificaciones.NuevoPlantillasMeta(cfg.WhatsAppToken, cfg.WhatsAppBusinessAccountID, ""),
+		base:            base,
+		cancelBase:      cancel,
+		eval:            EstadoEvaluacion{Estado: "inactiva"},
+		semComputrabajo: make(chan struct{}, 1),
+		esperarCT:       esperarReal,
+		semValidadores:  make(chan struct{}, 1),
+		politica:        politicaPorDefecto(cfg),
+		limite:          nuevoLimitadorIP(60, time.Minute),
+		limiteLogin:     nuevoLimitadorIP(10, time.Minute),
+		despertar:       make(chan struct{}, 1),
+		cambios:         nuevoDifusor(),
+		numCuentas:      len(cuentas),
 		fabricaAnalizador: func(fuente orquestador.FuenteCandidatos, opts orquestador.OpcionesAnalisis, rep orquestador.Reportero) *orquestador.Analizador {
 			if cfg.SolicitudSoloPrueba {
 				opts.SimularSinCedula = esPrueba
@@ -138,8 +208,174 @@ func NuevoControladorRRHH(cfg *configuracion.Configuracion, repo RepositorioCand
 			return orquestador.NuevoAnalizador(cfg, fuente, opts, rep)
 		},
 	}
+	ritmo := ritmoDesdeConfiguracion(cfg.RitmoCT)
+	for range max(len(cuentas), 1) {
+		c.cortacircuitosCT = append(c.cortacircuitosCT, agentes.NuevoCortacircuitosComputrabajo())
+	}
+	c.fabricaOfertas = func(cuenta int) FuenteOfertas {
+		return agentes.NuevoAgenteComputrabajo(cuentas[cuenta]).
+			ConConfiguracionRitmo(ritmo).
+			ConLimitadorRitmo(agentes.NuevoLimitadorRitmoConJitter(ritmo)).
+			ConCortacircuitos(c.cortacircuitosCT[cuenta])
+	}
+	c.conectarBucketDocumentos()
+	c.inicializarServiciosV2()
+	c.enlazarAdaptadoresBase(repo)
 	c.cargarOfertasGuardadas()
 	return c
+}
+
+func (c *ControladorRRHH) inicializarServiciosV2() {
+	grupos := ProveedorGruposOperadorConductor{}
+	c.servicioSincronizacion = NuevoServicioSincronizacion(
+		c.base,
+		c,
+		c.sincDB,
+		c.cambios,
+		&c.refrescos,
+	)
+	c.servicioAnalisis = NuevoServicioAnalisis(
+		c.base,
+		c.trabajosDB,
+		c.catalogoDB,
+		c,
+		grupos,
+		c.cambios,
+		func(fuente orquestador.FuenteCandidatos, opts orquestador.OpcionesAnalisis, rep orquestador.Reportero) *orquestador.Analizador {
+			return c.fabricaAnalizador(fuente, opts, rep)
+		},
+		c.resolverOferta,
+		c.slugDe,
+		c.jobEnCursoLocal,
+		&c.refrescos,
+	)
+	c.servicioSincronizacion.ConPoliticaAcceso(c.politica, c.ahora)
+	c.servicioAnalisis.ConPoliticaAcceso(c.politica, c.ahora)
+	c.servicioAnalisis.pausaCambioCuenta = c.cfg.RitmoCT.PausaCambioCuenta
+	if c.cfg.DirectorioDescargas != "" {
+		// Hermana de descargas/, que sí se sirve por web.
+		c.servicioAnalisis.dirMovimientos = filepath.Join(filepath.Dir(c.cfg.DirectorioDescargas), "movimientos")
+	}
+	c.servicioVacantes = NuevoServicioVacantes(
+		c.catalogoDB,
+		grupos,
+		func() modelos.EstadoSincronizacion {
+			if c.servicioSincronizacion == nil {
+				return modelos.EstadoSincronizacion{}
+			}
+			return c.servicioSincronizacion.Estado()
+		},
+		func() *JobAnalisisV2 {
+			if c.servicioAnalisis != nil {
+				if j := c.servicioAnalisis.JobActivo(); j != nil {
+					return j
+				}
+			}
+			if local := c.jobEnCursoLocal(); local != nil {
+				est := local.estadoJob()
+				return &JobAnalisisV2{
+					ID:          est.ID,
+					OfertaID:    est.OfertaID,
+					Titulo:      est.Titulo,
+					Estado:      est.Estado,
+					Resumen:     est.Resumen,
+					CreadoEn:    est.Inicio,
+					IniciadoEn:  &est.Inicio,
+					TerminadoEn: est.Fin,
+					URLStream:   "/api/v2/jobs/" + est.ID + "/eventos",
+				}
+			}
+			return nil
+		},
+	)
+	c.servicioCandidatos = NuevoServicioCandidatos(
+		c.lectorAlcanceDB,
+		c.catalogoDB,
+		grupos,
+	)
+	c.controladoresV2 = NuevoControladoresV2(
+		c.servicioVacantes,
+		c.servicioSincronizacion,
+		c.servicioCandidatos,
+		c.servicioAnalisis,
+		func(r *http.Request) string {
+			if u, ok := c.usuarioDe(r); ok {
+				if strings.TrimSpace(u.Correo) != "" {
+					return u.Correo
+				}
+				return u.Nombre
+			}
+			return ""
+		},
+		c.base,
+	)
+}
+
+// ConfigurarAdaptadoresV2 enlaza cualquiera de las interfaces segregadas v2 soportadas por origen.
+func (c *ControladorRRHH) ConfigurarAdaptadoresV2(origen any) {
+	c.enlazarAdaptadoresBase(origen)
+}
+
+func (c *ControladorRRHH) enlazarAdaptadoresBase(origen any) {
+	if origen == nil {
+		return
+	}
+	if cat, ok := origen.(CatalogoVacantesDB); ok {
+		c.catalogoDB = cat
+	}
+	if sinc, ok := origen.(SincronizadorCatalogoDB); ok {
+		c.sincDB = sinc
+	}
+	if lec, ok := origen.(LectorCandidatosAlcanceDB); ok {
+		c.lectorAlcanceDB = lec
+	}
+	if trab, ok := origen.(AlmacenTrabajosAnalisisDB); ok {
+		c.trabajosDB = trab
+	}
+	if pend, ok := origen.(LectorPendientesReintentoDB); ok {
+		c.pendientesDB = pend
+	}
+	if rank, ok := origen.(RepositorioRankingDB); ok {
+		c.rankingDB = rank
+	}
+	if lu, ok := origen.(LectorUltimaSincronizacionDB); ok && c.servicioSincronizacion != nil {
+		c.servicioSincronizacion.ConLectorUltimaSincronizacion(lu)
+	}
+	// Los archivos de cada candidato van al mismo bucket que los documentos (un solo cliente de S3).
+	if alm, ok := origen.(interface {
+		UsarNube(almacen.NubeArchivos, bool)
+		Materializar(context.Context, string) error
+	}); ok {
+		if n, ok := c.nube.(almacen.NubeArchivos); ok {
+			alm.UsarNube(n, c.cfg.S3BorrarLocal)
+			utilidades.MaterializadorArchivos = func(ruta string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancel()
+				if err := alm.Materializar(ctx, ruta); err != nil {
+					log.Printf("[s3] no se pudo recuperar %s: %v", ruta, err)
+				}
+			}
+		}
+	}
+	c.sincronizarServiciosV2()
+}
+
+func (c *ControladorRRHH) sincronizarServiciosV2() {
+	if c.servicioVacantes == nil {
+		c.inicializarServiciosV2()
+	}
+	c.servicioVacantes.db = c.catalogoDB
+	c.servicioSincronizacion.ConSincDB(c.sincDB)
+	c.servicioCandidatos.lector = c.lectorAlcanceDB
+	c.servicioCandidatos.vacantes = c.catalogoDB
+	c.servicioAnalisis.ConBases(c.trabajosDB, c.catalogoDB)
+}
+
+func (c *ControladorRRHH) v2() *ControladoresV2 {
+	if c.controladoresV2 == nil {
+		c.inicializarServiciosV2()
+	}
+	return c.controladoresV2
 }
 
 // ConPersistencia hace que los análisis en vivo también guarden a cada candidato en la base de
@@ -149,6 +385,7 @@ func (c *ControladorRRHH) ConPersistencia(p orquestador.Persistencia) {
 	c.fabricaAnalizador = func(fuente orquestador.FuenteCandidatos, opts orquestador.OpcionesAnalisis, rep orquestador.Reportero) *orquestador.Analizador {
 		return fabrica(fuente, opts, rep).ConPersistencia(p)
 	}
+	c.enlazarAdaptadoresBase(p)
 }
 
 // ConBase hace que el servidor guarde lo que analiza en la base de datos Y lea de ella las
@@ -156,12 +393,95 @@ func (c *ControladorRRHH) ConPersistencia(p orquestador.Persistencia) {
 func (c *ControladorRRHH) ConBase(b Base) {
 	c.ConPersistencia(b)
 	c.repositorio = NuevoRepositorioMySQL(NuevoRepositorioDisco(c.cfg.DirectorioDescargas), b, c.cfg.DirectorioDescargas)
+	c.enlazarAdaptadoresBase(b)
+	if c.trabajosDB != nil {
+		if n, err := c.trabajosDB.RecuperarTrabajosAnalisisInterrumpidos(c.base); err != nil {
+			log.Printf("[!] Error recuperando jobs de análisis interrumpidos al iniciar: %v", err)
+		} else if n > 0 {
+			log.Printf("[*] Se marcaron %d jobs de análisis interrumpidos como error al iniciar.", n)
+		}
+	}
 	c.solicitudes, c.envios, c.trabajos, c.historiales = b, b, b, b
+	if rc, ok := b.(RepositorioCorridasProgramadas); ok {
+		c.corridas = rc
+	}
+	if lc, ok := b.(LectorCorridasProgramadas); ok {
+		c.lectorCorridas = lc
+	}
 	if s, ok := b.(sesionesBase); ok {
 		c.sesiones = s
 	}
 	if pb, ok := b.(parametrosBase); ok {
 		c.parametros = pb
+	}
+	if ab, ok := b.(agendaBase); ok {
+		c.agenda = ab
+	}
+	if cb, ok := b.(citacionesBase); ok {
+		c.citaciones = cb
+	}
+	if pb, ok := b.(pruebasBase); ok {
+		c.pruebas = pb
+	}
+	if pcb, ok := b.(pruebaConduccionBase); ok {
+		c.pruebasConduccion = pcb
+	}
+	if dc, ok := b.(datosCandidatoBase); ok {
+		c.datosCandidato = dc
+	}
+	if fs, ok := b.(formularioSeleccionBase); ok {
+		c.formularios = fs
+	}
+	if fi, ok := b.(fisioterapeutaBase); ok {
+		c.fisioterapeuta = fi
+	}
+	if vp, ok := b.(valoracionPruebaBase); ok {
+		c.valoracionPrueba = vp
+	}
+	if v, ok := b.(validacionSSTBase); ok {
+		c.validacionSST = v
+	}
+	if ev, ok := b.(envioSIES24Base); ok {
+		c.envioSIES24 = ev
+	}
+	if ce, ok := b.(colaExamenesBase); ok {
+		c.colaExamenes = ce
+	}
+	if cn, ok := b.(colaNotificacionesBase); ok {
+		c.colaNotif = cn
+	}
+	if cc, ok := b.(colaCorreoBase); ok {
+		c.colaCorreo = cc
+	}
+	if es, ok := b.(estudioSeguridadBase); ok {
+		c.estudioSeguridad = es
+	}
+	if ad, ok := b.(admisiblesBase); ok {
+		c.admisibles = ad
+	}
+	if av, ok := b.(avancesBase); ok {
+		c.avances = av
+	}
+	if d, ok := b.(documentosBase); ok {
+		c.documentos = d
+	}
+	if ps, ok := b.(psicosensometricaBase); ok {
+		c.psicosensometrica = ps
+	}
+	if vb, ok := b.(validacionBase); ok {
+		c.validacion = vb
+	}
+	if cb, ok := b.(consentimientoBase); ok {
+		c.consentimientos = cb
+	}
+	if ab, ok := b.(asistenciaBase); ok {
+		c.asistencia = ab
+	}
+	if cc, ok := b.(citadosContratoBase); ok {
+		c.citadosContrato = cc
+	}
+	if cb, ok := b.(contactoBase); ok {
+		c.contactos = cb
 	}
 	if rb, ok := b.(reanalisisBase); ok {
 		c.reanalisis = rb
@@ -174,9 +494,9 @@ func (c *ControladorRRHH) Detener() {
 	c.cancelBase()
 	c.refrescos.Wait()
 	// Cerrar el Chrome de Computrabajo si se llegó a abrir.
-	c.semCT <- struct{}{}
+	c.semComputrabajo <- struct{}{}
 	c.descartarFuenteComputrabajo()
-	<-c.semCT
+	<-c.semComputrabajo
 }
 
 // ResponderJSON serializa el objeto antes de escribir: si la serialización falla se responde 500
@@ -601,6 +921,7 @@ func (c *ControladorRRHH) ManejarServirPDF(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	utilidades.Materializar(seguro)
 	archivo, err := os.Open(seguro)
 	if err != nil {
 		ResponderJSON(w, http.StatusNotFound, map[string]string{"error": "Archivo no encontrado"})

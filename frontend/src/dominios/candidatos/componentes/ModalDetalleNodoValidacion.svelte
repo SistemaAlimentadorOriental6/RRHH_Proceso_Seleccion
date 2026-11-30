@@ -14,7 +14,7 @@
   import type {
     DatosCandidatoEscenario,
     DefinicionNodoValidacion
-  } from '../modelos/flujoValidacion';
+  } from '../contratos/modelosFlujo';
 
   interface Propiedades {
     abierto: boolean;

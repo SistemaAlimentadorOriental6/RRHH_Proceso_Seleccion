@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
 )
 
+// userAgentChrome es el UA de respaldo para clientes net/http y para los agentes que aún lo fijan en Chrome.
 const userAgentChrome = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 
 var (
@@ -26,20 +29,34 @@ func soloDigitos(texto string) string {
 	return reNoDigitos.ReplaceAllString(texto, "")
 }
 
-// opcionesChrome devuelve las opciones base de Chrome compartidas por todos los scrapers.
-// Copia el slice de opciones por defecto para no mutar el arreglo global de chromedp.
+// chromeVisible (RRHH_CHROME_VISIBLE=true) muestra las ventanas de los portales para ver qué hace cada análisis.
+func chromeVisible() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("RRHH_CHROME_VISIBLE")), "true")
+}
+
+// opcionesChrome devuelve las opciones base de Chrome compartidas por los scrapers, con el UA fijo
+// de siempre para no cambiar el comportamiento de OFAC, SIMIT, Procuraduría, etc.
 func opcionesChrome(headless bool, extra ...chromedp.ExecAllocatorOption) []chromedp.ExecAllocatorOption {
+	return opcionesChromeNativas(headless, append([]chromedp.ExecAllocatorOption{chromedp.UserAgent(userAgentChrome)}, extra...)...)
+}
+
+// opcionesChromeNativas es como opcionesChrome pero sin sobrescribir el User-Agent: Chrome envía su
+// UA y sus Client Hints reales, sin contradicciones entre ambos.
+// Copia el slice de opciones por defecto para no mutar el arreglo global de chromedp.
+func opcionesChromeNativas(headless bool, extra ...chromedp.ExecAllocatorOption) []chromedp.ExecAllocatorOption {
 	opts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+10+len(extra))
 	opts = append(opts, chromedp.DefaultExecAllocatorOptions[:]...)
 	opts = append(opts,
-		chromedp.Flag("headless", headless),
+		chromedp.Flag("headless", headless && !chromeVisible()),
 		chromedp.Flag("disable-gpu", true),
 		chromedp.Flag("no-sandbox", true),
 		chromedp.Flag("disable-dev-shm-usage", true),
 		chromedp.Flag("disable-blink-features", "AutomationControlled"),
 		chromedp.Flag("disable-extensions", true),
 		chromedp.Flag("mute-audio", true),
-		chromedp.UserAgent(userAgentChrome),
+		// Valores por defecto: van antes de extra, que gana porque cada opción reescribe la misma bandera.
+		chromedp.WindowSize(1366, 860),
+		chromedp.Flag("lang", "es-CO"),
 	)
 	return append(opts, extra...)
 }
@@ -165,25 +182,39 @@ func esperarURL(ctx context.Context, cond func(string) bool, timeout time.Durati
 	}
 }
 
-// patronesRecursosPesados son recursos que un scraper de texto no necesita: imágenes, fuentes y
-// trackers. Bloquearlos acorta mucho la carga de páginas con decenas de fotos de candidatos.
-var patronesRecursosPesados = []string{
-	"*://*:*/*.png", "*://*:*/*.jpg", "*://*:*/*.jpeg", "*://*:*/*.gif", "*://*:*/*.webp", "*://*:*/*.svg", "*://*:*/*.ico",
-	"*://*:*/*.woff", "*://*:*/*.woff2", "*://*:*/*.ttf", "*://*:*/*.mp4",
-	"*://ii.ct-stc.com:*/*", // CDN de imágenes de Computrabajo (fotos de candidatos)
+// patronesTrackers son la analítica y publicidad de terceros: no aportan nada a ninguna lectura.
+var patronesTrackers = []string{
 	"*://*.google-analytics.com:*/*", "*://*.googletagmanager.com:*/*", "*://*.doubleclick.net:*/*",
 	"*://*.facebook.net:*/*", "*://*.hotjar.com:*/*", "*://*.clarity.ms:*/*",
 }
 
+// patronesRecursosPesados son recursos que un scraper de texto no necesita: imágenes, fuentes y
+// trackers. Bloquearlos acorta mucho la carga de páginas con decenas de fotos de candidatos.
+var patronesRecursosPesados = append([]string{
+	"*://*:*/*.png", "*://*:*/*.jpg", "*://*:*/*.jpeg", "*://*:*/*.gif", "*://*:*/*.webp", "*://*:*/*.svg", "*://*:*/*.ico",
+	"*://*:*/*.woff", "*://*:*/*.woff2", "*://*:*/*.ttf", "*://*:*/*.mp4",
+	"*://ii.ct-stc.com:*/*", // CDN de imágenes de Computrabajo (fotos de candidatos)
+}, patronesTrackers...)
+
 // bloquearRecursosPesados es una acción chromedp que activa el bloqueo en la pestaña actual.
 // Es de mejor esfuerzo: si el navegador no lo soporta, la página simplemente carga completa.
 func bloquearRecursosPesados() chromedp.Action {
+	return bloquearURLs(patronesRecursosPesados)
+}
+
+// bloquearTrackers bloquea solo los trackers: imágenes, CSS y fuentes cargan para que la captura y
+// el PDF de evidencia se vean como en el portal.
+func bloquearTrackers() chromedp.Action {
+	return bloquearURLs(patronesTrackers)
+}
+
+func bloquearURLs(patronesURL []string) chromedp.Action {
 	return chromedp.ActionFunc(func(ctx context.Context) error {
 		if err := network.Enable().Do(ctx); err != nil {
 			return nil
 		}
-		patrones := make([]*network.BlockPattern, len(patronesRecursosPesados))
-		for i, p := range patronesRecursosPesados {
+		patrones := make([]*network.BlockPattern, len(patronesURL))
+		for i, p := range patronesURL {
 			patrones[i] = &network.BlockPattern{URLPattern: p, Block: true}
 		}
 		_ = network.SetBlockedURLs().WithURLPatterns(patrones).Do(ctx)

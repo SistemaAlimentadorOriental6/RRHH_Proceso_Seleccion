@@ -10,7 +10,7 @@
   import CampoEntrada from '../../../compartido/componentes/CampoEntrada.svelte';
   import SelectorFecha from '../../../compartido/componentes/SelectorFecha.svelte';
   import BotonPrimario from '../../../compartido/componentes/BotonPrimario.svelte';
-  import { consultarSolicitudDatos, enviarDatosSolicitud } from '../servicios/clienteRrhh';
+  import { clienteCandidatosHttpPorDefecto } from '../infraestructura/clienteCandidatosHttp';
 
   // Ruta pública que llega por correo o WhatsApp: /validar-datos/:token
   // El token es la única credencial y no lleva datos personales. Lo que ya sabemos del candidato
@@ -56,7 +56,7 @@
       return;
     }
     try {
-      const { cuerpo } = await consultarSolicitudDatos(token, senal);
+      const { cuerpo } = await clienteCandidatosHttpPorDefecto.consultarSolicitudPublica(token, senal);
       mensajeFase = cuerpo.error ?? '';
       switch (cuerpo.estado) {
         case 'pendiente':
@@ -119,7 +119,7 @@
 
     enviando = true;
     try {
-      const { codigo, cuerpo } = await enviarDatosSolicitud(token, {
+      const { codigo, cuerpo } = await clienteCandidatosHttpPorDefecto.enviarSolicitudPublica(token, {
         cedula,
         fecha_nacimiento: fechaNacimiento,
         autoriza,

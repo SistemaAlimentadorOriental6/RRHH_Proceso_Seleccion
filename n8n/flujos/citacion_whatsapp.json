@@ -1,0 +1,504 @@
+{
+  "name": "Citación WhatsApp",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "citacion-invitar",
+        "authentication": "headerAuth",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "cdf43d65-395c-4c1d-9f59-e686949bee21",
+      "name": "Recibir invitación",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        0
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "RRHH n8n token"
+        }
+      },
+      "webhookId": "35ca9099-8c94-4ccd-826e-f975fe3370f6"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v23.0/TU_PHONE_NUMBER_ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', to: $json.body.telefono, type: 'template', template: { name: 'plantilla_personal_preseleccion', language: { code: 'es' }, components: [ { type: 'body', parameters: [{ type: 'text', parameter_name: 'fecha_asistencia', text: $json.body.fecha_asistencia }, { type: 'text', parameter_name: 'hora_asistencia', text: $json.body.hora_asistencia }, { type: 'text', parameter_name: 'salario_operador', text: $json.body.salario_operador }] }, { type: 'button', sub_type: 'quick_reply', index: '0', parameters: [{ type: 'payload', payload: 'CIT:' + $json.body.citacion_id + ':si' }] }, { type: 'button', sub_type: 'quick_reply', index: '1', parameters: [{ type: 'payload', payload: 'CIT:' + $json.body.citacion_id + ':no' }] }, { type: 'button', sub_type: 'quick_reply', index: '2', parameters: [{ type: 'payload', payload: 'CIT:' + $json.body.citacion_id + ':reagendar' }] } ] } }) }}",
+        "options": {}
+      },
+      "id": "bcb158ba-2b7e-43d0-8feb-c4d901b3ba97",
+      "name": "Enviar invitación",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        320,
+        0
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Meta WhatsApp token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "updates": [
+          "messages"
+        ],
+        "options": {}
+      },
+      "id": "ff42d7df-0cec-4c31-bb44-9541786ce66b",
+      "name": "Recibir mensaje WhatsApp",
+      "type": "n8n-nodes-base.whatsAppTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        360
+      ],
+      "credentials": {
+        "whatsAppTriggerApi": {
+          "id": "",
+          "name": "WhatsApp Trigger RRHH"
+        }
+      },
+      "webhookId": "c59a342e-e19b-4b10-a8ae-7a2ca718ede1"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Convierte lo que llega de WhatsApp en una acción. Los botones traen el payload \"CIT:<id>:<acción>\"\n// que se puso al enviar la invitación; la respuesta \"1\" o \"2\" es texto libre.\nconst salida = [];\nfor (const item of $input.all()) {\n  const m = (item.json.messages || [])[0];\n  if (!m) continue; // avisos de entrega o lectura: no son respuestas\n\n  let payload = '';\n  let texto = null;\n  if (m.type === 'button') payload = (m.button && m.button.payload) || '';\n  else if (m.type === 'interactive') payload = (m.interactive && m.interactive.button_reply && m.interactive.button_reply.id) || '';\n  else if (m.type === 'text') texto = ((m.text && m.text.body) || '').trim();\n  else continue; // imágenes, audios, etc.\n\n  const boton = /^CIT:([0-9a-f-]{36}):(si|no|reagendar)$/i.exec(payload);\n  if (boton) {\n    salida.push({ json: { from: m.from, mensaje_id: m.id, citacion_id: boton[1], accion: boton[2].toLowerCase(), opcion: 0 } });\n    continue;\n  }\n  if (texto !== null) {\n    // Cualquier texto cuenta como intento de elegir fecha; Go decide si hay alguna esperando una (y si es válido).\n    const numero = /^(\\d+)\\s*[.)]?$/.exec(texto);\n    salida.push({ json: { from: m.from, mensaje_id: m.id, citacion_id: '', accion: 'opcion', opcion: numero ? Number(numero[1]) : 0 } });\n  }\n}\nreturn salida;\n"
+      },
+      "id": "47c67eef-8c02-4306-8228-2dfd115ecad0",
+      "name": "Interpretar mensaje",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        300,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "URL_GO_RRHH/api/n8n/citaciones/respuesta",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ citacion_id: $json.citacion_id, telefono: $json.from, accion: $json.accion, opcion: $json.opcion }) }}",
+        "options": {}
+      },
+      "id": "f8126cfa-1da8-4945-9eb7-d97e241dd5ab",
+      "name": "Registrar respuesta",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        600,
+        360
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "RRHH n8n token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "8bf20c51-bd6d-4be5-9e7b-f51ba2b974c1",
+                    "leftValue": "={{ $json.resultado }}",
+                    "rightValue": "confirmada",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "confirmada"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "c55cb382-8829-49c1-8822-0de6653174cf",
+                    "leftValue": "={{ $json.resultado }}",
+                    "rightValue": "rechazada",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "rechazada"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "4e27aaeb-9455-4efc-8527-555d3b3eea27",
+                    "leftValue": "={{ $json.resultado }}",
+                    "rightValue": "esperando_opcion",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "esperando_opcion"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "dcea9e28-df90-4df2-87a3-e10a14192fb4",
+                    "leftValue": "={{ $json.resultado }}",
+                    "rightValue": "sin_disponibilidad",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "sin_disponibilidad"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict"
+                },
+                "conditions": [
+                  {
+                    "id": "e49587ef-a95f-4e9d-bd06-7d9fc899cd79",
+                    "leftValue": "={{ $json.resultado }}",
+                    "rightValue": "opcion_invalida",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    }
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "opcion_invalida"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "03f28b38-7367-4c04-9a12-fc5a39ac5c67",
+      "name": "¿Qué respondió?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3,
+      "position": [
+        900,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v23.0/TU_PHONE_NUMBER_ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', to: $('Interpretar mensaje').item.json.from, type: 'template', template: { name: 'plantilla_personal_preseleccionado_asistencia_si', language: { code: 'es' }, components: [{ type: 'body', parameters: [{ type: 'text', parameter_name: 'fecha_asistencia', text: $json.fecha_texto }, { type: 'text', parameter_name: 'hora_asistencia', text: $json.hora_texto }] }] } }) }}",
+        "options": {}
+      },
+      "id": "4c1743d7-284e-44e4-a2c3-9108fdc5f03b",
+      "name": "Enviar confirmación",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1220,
+        120
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Meta WhatsApp token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v23.0/TU_PHONE_NUMBER_ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', to: $('Interpretar mensaje').item.json.from, type: 'template', template: { name: 'plantilla_personal_preseleccionado_asistencia_no', language: { code: 'en' } } }) }}",
+        "options": {}
+      },
+      "id": "b441eafe-f62e-4ec3-8809-7ce34d5c23f1",
+      "name": "Enviar despedida",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1220,
+        280
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Meta WhatsApp token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v23.0/TU_PHONE_NUMBER_ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', to: $('Interpretar mensaje').item.json.from, type: 'template', template: { name: 'plantilla_personal_preseleccionado_asistencia_reagendamiento', language: { code: 'es' }, components: [{ type: 'body', parameters: [{ type: 'text', parameter_name: 'fechas_disponibles_1', text: $json.opciones[0] }, { type: 'text', parameter_name: 'fechas_disponibles_2', text: $json.opciones[1] }] }] } }) }}",
+        "options": {}
+      },
+      "id": "97e7abb6-26b6-4327-97fa-53043ed08183",
+      "name": "Enviar fechas disponibles",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1220,
+        440
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Meta WhatsApp token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v23.0/TU_PHONE_NUMBER_ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', to: $('Interpretar mensaje').item.json.from, type: 'text', text: { body: \"Por ahora no tenemos otras fechas disponibles para reagendar. Gracias por tu interés.\" } }) }}",
+        "options": {}
+      },
+      "id": "a7e0d793-388f-475a-ba7e-c8666ce0e44b",
+      "name": "Avisar sin fechas",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1220,
+        600
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Meta WhatsApp token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://graph.facebook.com/v23.0/TU_PHONE_NUMBER_ID/messages",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ messaging_product: 'whatsapp', to: $('Interpretar mensaje').item.json.from, type: 'text', text: { body: \"Responde únicamente con el número 1 o 2 para elegir tu fecha. 🚌\" } }) }}",
+        "options": {}
+      },
+      "id": "64aa223c-2114-4f66-8979-0c8b00dabf0f",
+      "name": "Pedir opción válida",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1220,
+        760
+      ],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "Meta WhatsApp token"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## A · Invitación\nGo avisa por POST (encabezado X-Api-Key) y este flujo envía la plantilla con los 3 botones. Cada botón lleva el id de la citación en su payload. Responde 200 solo si Meta aceptó el mensaje.",
+        "height": 120,
+        "width": 520
+      },
+      "id": "18996c49-9fc7-4144-8845-f9275c978397",
+      "name": "Nota flujo A",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## B · Respuestas\nCada respuesta se registra en Go (única fuente de datos); Go devuelve el resultado y este flujo elige la plantilla. Si la persona ya respondió antes, Go devuelve «repetida» y no se envía nada.",
+        "height": 120,
+        "width": 880
+      },
+      "id": "143dd5f5-5337-48ec-afb7-05b3aed06340",
+      "name": "Nota flujo B",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        220
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Recibir invitación": {
+      "main": [
+        [
+          {
+            "node": "Enviar invitación",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Recibir mensaje WhatsApp": {
+      "main": [
+        [
+          {
+            "node": "Interpretar mensaje",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Interpretar mensaje": {
+      "main": [
+        [
+          {
+            "node": "Registrar respuesta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Registrar respuesta": {
+      "main": [
+        [
+          {
+            "node": "¿Qué respondió?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "¿Qué respondió?": {
+      "main": [
+        [
+          {
+            "node": "Enviar confirmación",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Enviar despedida",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Enviar fechas disponibles",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Avisar sin fechas",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Pedir opción válida",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "4111ea78-2e32-4ea8-a575-f9ae5b0a11ba",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

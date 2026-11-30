@@ -90,7 +90,7 @@ func TestElTrabajadorReanudaAlCandidatoQueEntregoSusDatos(t *testing.T) {
 	if guardado := p.guardado("Carlos Perez"); guardado == nil || guardado.EstadoProceso != "" || !guardado.EsApto {
 		t.Errorf("resultado guardado: %+v", guardado)
 	}
-	if len(ctrl.semCT) != 0 {
+	if len(ctrl.semValidadores) != 0 {
 		t.Error("el trabajador debe liberar el navegador al terminar")
 	}
 	// No queda nada más: el siguiente intento no encuentra trabajo.
@@ -99,19 +99,19 @@ func TestElTrabajadorReanudaAlCandidatoQueEntregoSusDatos(t *testing.T) {
 	}
 }
 
-// Las reanudaciones y los análisis de vacantes comparten navegadores: si hay uno en curso se espera.
+// Las reanudaciones y los análisis de vacantes comparten los validadores: si hay uno en curso se espera.
 func TestElTrabajadorEsperaSiHayUnAnalisisEnCurso(t *testing.T) {
 	consultas := nuevasConsultas("CARLOS", "PEREZ")
 	ctrl, trabajos, _ := montarTrabajador(t, consultas)
 
-	ctrl.semCT <- struct{}{} // un análisis de vacante tiene el navegador
+	ctrl.semValidadores <- struct{}{} // un análisis tiene los validadores (ADRES)
 	if ctrl.reanudarUna("prueba") {
 		t.Error("con el navegador ocupado no debe procesar")
 	}
 	if trabajos.reclamos != 0 {
 		t.Errorf("tampoco debe reclamar el trabajo (reclamos=%d): lo tomaría y lo dejaría varado", trabajos.reclamos)
 	}
-	<-ctrl.semCT
+	<-ctrl.semValidadores
 	if !ctrl.reanudarUna("prueba") {
 		t.Error("liberado el navegador debe procesar")
 	}
@@ -135,7 +135,7 @@ func TestUnaReanudacionFallidaSeCierraConElError(t *testing.T) {
 	if len(trabajos.terminados) != 1 || trabajos.terminados[0] == nil {
 		t.Errorf("sin cédula debía cerrarse con error: %v", trabajos.terminados)
 	}
-	if len(ctrl.semCT) != 0 {
+	if len(ctrl.semValidadores) != 0 {
 		t.Error("aun fallando debe liberar el navegador")
 	}
 }

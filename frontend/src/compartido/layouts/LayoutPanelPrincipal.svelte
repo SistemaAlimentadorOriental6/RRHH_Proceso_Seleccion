@@ -2,7 +2,7 @@
   import type { Snippet } from 'svelte';
   import BarraLateral from '../componentes/navegacion/BarraLateral.svelte';
   import EncabezadoPrincipal from '../componentes/navegacion/EncabezadoPrincipal.svelte';
-  import type { MigaDePan, SubItemNavegacion } from '../configuracion/navegacion.config';
+  import type { MigaDePan, RolArea, SubItemNavegacion } from '../configuracion/navegacion.config';
 
   interface Propiedades {
     rutaActiva: string;
@@ -11,6 +11,10 @@
     migasDePan?: MigaDePan[];
     nombreUsuario?: string;
     rolUsuario?: string;
+    /** Cuenta de candidato: el menú solo muestra la prueba de conocimiento. */
+    soloPrueba?: boolean;
+    /** Cuenta de área (PESV, fisioterapeuta): el menú solo muestra lo suyo. */
+    rolArea?: RolArea | null;
     estadoMotor?: string;
     totalEventosLog?: number;
     alCambiarRuta: (item: SubItemNavegacion) => void;
@@ -26,6 +30,8 @@
     migasDePan = [],
     nombreUsuario = 'Especialista Selección',
     rolUsuario = 'Administrador RRHH',
+    soloPrueba = false,
+    rolArea = null,
     estadoMotor = 'Motor Orquestador Activo',
     totalEventosLog = 0,
     alCambiarRuta,
@@ -33,25 +39,46 @@
     alCerrarSesion,
     children
   }: Propiedades = $props();
+
+  let menuMovilAbierto = $state(false);
 </script>
+
+<svelte:window onkeydown={(e) => e.key === 'Escape' && (menuMovilAbierto = false)} />
 
 <div class="contenedor-layout">
   <BarraLateral
     {rutaActiva}
     {nombreUsuario}
     {rolUsuario}
+    {soloPrueba}
+    {rolArea}
     alSeleccionarRuta={alCambiarRuta}
     {alCerrarSesion}
+    abiertaMovil={menuMovilAbierto}
+    alCerrarMovil={() => (menuMovilAbierto = false)}
   />
+
+  {#if menuMovilAbierto}
+    <button
+      type="button"
+      class="fondo-menu-movil"
+      aria-label="Cerrar menú"
+      onclick={() => (menuMovilAbierto = false)}
+    ></button>
+  {/if}
 
   <div class="area-principal">
     <EncabezadoPrincipal
+      {rutaActiva}
       seccion={seccionActiva}
       titulo={tituloActivo}
       {migasDePan}
+      soloPrueba={soloPrueba || rolArea !== null}
       {estadoMotor}
       {totalEventosLog}
       {alNavegarMiga}
+      alSeleccionarConfiguracion={alCambiarRuta}
+      alAbrirMenu={() => (menuMovilAbierto = true)}
     />
 
     <main class="contenido-vista">
@@ -67,6 +94,19 @@
     display: flex;
     background-color: #ffffff;
     overflow: hidden;
+  }
+
+  .fondo-menu-movil {
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.4);
+    z-index: 150;
+  }
+
+  @media (min-width: 768px) {
+    .fondo-menu-movil {
+      display: none;
+    }
   }
 
   .area-principal {

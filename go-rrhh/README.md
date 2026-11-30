@@ -130,6 +130,7 @@ go build -o rrhh.exe .
 
 Los listados omiten `texto_cv`/`texto_perfil`; use `?incluir_cv=1` para incluirlos.
 Variables: `RRHH_CORS_ORIGINS` (orígenes permitidos, por defecto los puertos locales de Vite y 8080),
+`RRHH_COMPUTRABAJO_ACTIVO=false` (apaga la búsqueda en Computrabajo: no se listan vacantes del portal ni se hace scraping, y solo se buscan candidatos en el correo; sin la variable queda activa y requiere reiniciar),
 `RRHH_PRECALENTAR_COMPUTRABAJO=true` (abre Chrome y la sesión al arrancar, para que la primera consulta de vacantes sea rápida), `OLLAMA_CONCURRENCIA` (candidatos evaluados a la vez, por defecto 2) y `SARLAFT_TLS_INSECURE=true`
 (solo si la descarga de la lista ONU falla por certificado).
 

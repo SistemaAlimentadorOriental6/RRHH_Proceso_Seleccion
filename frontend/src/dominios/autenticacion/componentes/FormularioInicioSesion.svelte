@@ -114,16 +114,6 @@
       <HugeiconsIcon icon={ArrowRight01Icon} size={20} strokeWidth={2.2} />
     </span>
   </BotonPrimario>
-
-  <div class="bloque-proteccion">
-    <p class="texto-proteccion">
-      Este sitio está protegido y se aplican la
-      <a href="#privacidad" class="enlace-legal">Política de privacidad</a>
-      y los
-      <a href="#terminos" class="enlace-legal">Términos de servicio</a>
-      de Google.
-    </p>
-  </div>
 </form>
 
 <style>
@@ -144,31 +134,5 @@
 
   :global(.boton-premium:hover) .icono-flecha {
     transform: translateX(4px);
-  }
-
-  .bloque-proteccion {
-    margin-top: 2px;
-    padding-top: 18px;
-    border-top: 1px solid rgba(160, 166, 174, 0.16);
-    text-align: center;
-  }
-
-  .texto-proteccion {
-    font-size: 11px;
-    line-height: 1.65;
-    color: var(--color-texto-grey);
-    max-width: 330px;
-    margin: 0 auto;
-  }
-
-  .enlace-legal {
-    color: var(--color-primario);
-    font-weight: 600;
-    text-decoration: none;
-    transition: var(--transicion-vuesax);
-  }
-
-  .enlace-legal:hover {
-    text-decoration: underline;
   }
 </style>

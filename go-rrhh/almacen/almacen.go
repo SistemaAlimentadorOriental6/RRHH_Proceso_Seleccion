@@ -28,13 +28,15 @@ type Almacen struct {
 	reglaID     []byte              // reglas de idoneidad vigentes (leer con reglaVigente: cambia al guardar parámetros)
 	muRegla     sync.RWMutex
 	fuentes     map[string]bool     // códigos de la tabla fuentes (las nuevas llegan con migraciones opcionales)
+	nube        NubeArchivos        // bucket de S3 de los archivos del candidato; nil: solo disco
+	borrarLocal bool                // quitar de descargas/ lo ya subido
 
 	mu      sync.Mutex
 	ofertas map[string][]byte // id_computrabajo -> id
 }
 
 // versionEsquema es la última migración que el código necesita ya aplicada.
-const versionEsquema = 6
+const versionEsquema = 26
 
 // Abrir conecta con la base descrita en la configuración y comprueba que tenga el esquema.
 // slug y slugPersona convierten un título de vacante y un nombre en sus slugs
@@ -106,7 +108,7 @@ func nuevo(ctx context.Context, db *sql.DB, k *claves, descargas string, slug, s
 	if faltan, err := columnasFaltantes(ctx, db); err != nil {
 		return nil, fmt.Errorf("verificando las columnas de la base: %w", err)
 	} else if len(faltan) > 0 {
-		return nil, fmt.Errorf("a la base le faltan columnas (%s): ejecute completos 002 a 010 de almacen/migraciones/, que son seguros de repetir", strings.Join(faltan, ", "))
+		return nil, fmt.Errorf("a la base le faltan columnas o tablas (%s): ejecute completos 002 a 026 y 044_control_cedula.sql de almacen/migraciones/, que son seguros de repetir", strings.Join(faltan, ", "))
 	}
 
 	a := &Almacen{db: db, claves: k, descargas: descargas, slug: slug, slugPersona: slugPersona, ofertas: map[string][]byte{}, fuentes: map[string]bool{}}
@@ -127,7 +129,7 @@ func nuevo(ctx context.Context, db *sql.DB, k *claves, descargas string, slug, s
 	return a, nil
 }
 
-// columnasNecesarias son las columnas agregadas por la migración 002, de las que depende el guardado.
+// columnasNecesarias son las columnas agregadas por migraciones obligatorias, de las que depende el sistema.
 var columnasNecesarias = []string{
 	"perfiles.indice", "perfiles.nombre", "perfiles.slug_persona", "perfiles.url_foto",
 	"archivos.etapa", "validaciones.datos", "postulaciones.activa",
@@ -136,14 +138,26 @@ var columnasNecesarias = []string{
 	"evaluaciones_idoneidad.genero", "evaluaciones_idoneidad.detalle_eps",
 	"evaluaciones_idoneidad.detalle_runt", "evaluaciones_idoneidad.detalle_simit",
 	"evaluaciones_idoneidad.clasificacion", "evaluaciones_idoneidad.semillero", "postulaciones.clasificacion", // 010
+	"evaluaciones_ia.experiencia_conduccion_meses", // 014
+	"usuarios.rol",                                 // 015
+	"usuarios.postulacion_id",                      // 016
+	// 026: catálogo persistido, trabajos de análisis, backoff y reuso cross-vacante
+	"ofertas.id_externo", "ofertas.origen", "ofertas.url_candidatos", "ofertas.cuenta_indice",
+	"ofertas.activa_portal", "ofertas.total_inscritos_portal", "ofertas.estado_conteo",
+	"ofertas.error_conteo", "ofertas.ultima_sincronizacion_en",
+	"trabajos.clave_idempotencia", "trabajos.iniciado_en", "trabajos.progreso_resumen",
+	"postulaciones.tipo_error_proceso", "postulaciones.reintentos_tecnicos",
+	"postulaciones.proximo_reintento_en", "postulaciones.ausencias_consecutivas",
+	"validaciones.origen_reuso_id",
+	"postulaciones.omision", "reservas_cedula.cedula_hmac", // 044: una cédula solo se valida una vez
 }
 
-// columnasFaltantes devuelve cuáles de columnasNecesarias no existen en la base.
+// columnasFaltantes devuelve cuáles de columnasNecesarias o tablas obligatorias no existen en la base.
 func columnasFaltantes(ctx context.Context, db *sql.DB) ([]string, error) {
 	filas, err := db.QueryContext(ctx,
 		`SELECT CONCAT(table_name, '.', column_name) FROM information_schema.columns
-		  WHERE table_schema = DATABASE() AND table_name IN ('perfiles', 'archivos', 'evaluaciones_idoneidad', 'validaciones', 'postulaciones',
-		                                   'solicitudes_datos', 'datos_declarados', 'postulacion_historial', 'usuarios', 'sesiones')`)
+		  WHERE table_schema = DATABASE() AND table_name IN ('ofertas', 'trabajos', 'perfiles', 'archivos', 'evaluaciones_idoneidad', 'evaluaciones_ia', 'validaciones', 'postulaciones',
+		                                   'solicitudes_datos', 'datos_declarados', 'postulacion_historial', 'usuarios', 'sesiones', 'reservas_cedula')`)
 	if err != nil {
 		return nil, err
 	}
@@ -164,6 +178,14 @@ func columnasFaltantes(ctx context.Context, db *sql.DB) ([]string, error) {
 		if !existen[c] {
 			faltan = append(faltan, c)
 		}
+	}
+	var tieneFichas int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'postulacion_fichas'`).Scan(&tieneFichas); err != nil {
+		return nil, err
+	}
+	if tieneFichas == 0 {
+		faltan = append(faltan, "tabla:postulacion_fichas")
 	}
 	return faltan, nil
 }
@@ -230,7 +252,7 @@ func (a *Almacen) unaTx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 func reintentable(err error) bool {
 	var me *mysql.MySQLError
-	return errors.As(err, &me) && (me.Number == 1213 || me.Number == 1205)
+	return errors.As(err, &me) && (me.Number == 1213 || me.Number == 1205 || me.Number == 1020)
 }
 
 func soloDigitos(s string) string {

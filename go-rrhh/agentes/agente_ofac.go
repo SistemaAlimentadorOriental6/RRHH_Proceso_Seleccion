@@ -185,9 +185,12 @@ func (a *AgenteOfac) consultarUnaVez(ctx context.Context, cedula string, ultimo 
 		})()
 	`, literalJS(cedula))
 
+	defer registrarMovimiento(ctx, taskCtx, "ofac_fin")
+
 	if err := chromedp.Run(taskCtx,
 		chromedp.Navigate(a.cfg.URLOfac),
 		chromedp.WaitVisible("#ctl00_MainContent_txtID", chromedp.ByID),
+		accionMovimiento(ctx, "ofac_formulario"),
 		chromedp.Evaluate(scriptBuscar, nil),
 	); err != nil {
 		return nil, fmt.Errorf("error navegando portal OFAC: %w", err)

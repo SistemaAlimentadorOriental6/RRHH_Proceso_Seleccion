@@ -13,19 +13,22 @@
     ETIQUETA_ETAPA,
     ORDEN_ETAPAS,
     type CandidatoEnVivo,
-  } from "../modelos/analisisEnVivo";
-  import { ETIQUETA_VEREDICTO, veredictoDe } from "../servicios/almacenAnalisis.svelte";
-  import { urlCaptura } from "../servicios/clienteRrhh";
+  } from "../contratos/modelosCandidatos";
+  import { ETIQUETA_VEREDICTO, veredictoDe } from "../dominio/evaluacionEtapas";
+  import { urlCaptura } from "../infraestructura/clienteDescargasHttp";
   import TarjetaReglasAplicadas from "../../configuracion/componentes/TarjetaReglasAplicadas.svelte";
+  import Esqueleto from "../../../compartido/componentes/Esqueleto.svelte";
 
   interface Propiedades {
     candidato: CandidatoEnVivo | undefined;
     cargando: boolean;
+    error?: string | null;
+    alReintentar?: () => void;
     alVolver: () => void;
     alVerFlujo: () => void;
   }
 
-  let { candidato, cargando, alVolver, alVerFlujo }: Propiedades = $props();
+  let { candidato, cargando, error = null, alReintentar, alVolver, alVerFlujo }: Propiedades = $props();
 
   const r = $derived(candidato?.resultado ?? null);
   const ia = $derived(r?.evaluacion_ia ?? null);
@@ -81,14 +84,43 @@
   </div>
 
   {#if !candidato}
-    <div class="estado-vacio" aria-busy={cargando}>
-      {#if cargando}
-        <span class="spinner"></span>
-        <p>Leyendo los datos del candidato…</p>
-      {:else}
-        <p>No se encontró a este candidato en la vacante.</p>
-      {/if}
-    </div>
+    {#if cargando}
+      <section class="tarjeta cabecera" aria-busy="true" aria-label="Leyendo los datos del candidato">
+        <Esqueleto ancho="72px" alto="72px" radio="20px" />
+        <div class="identidad">
+          <Esqueleto ancho="45%" alto="16px" />
+          <Esqueleto ancho="30%" />
+          <Esqueleto ancho="90px" alto="22px" radio="999px" />
+        </div>
+        <Esqueleto ancho="96px" alto="96px" radio="50%" />
+      </section>
+      <section class="tarjeta">
+        <Esqueleto ancho="160px" alto="14px" />
+        <Esqueleto ancho="60%" alto="16px" />
+        <div class="aspectos">
+          {#each Array(4) as _, i (i)}<Esqueleto alto="74px" radio="16px" />{/each}
+        </div>
+      </section>
+      <div class="rejilla-dos columnas">
+        {#each Array(3) as _, i (i)}
+          <section class="tarjeta">
+            <Esqueleto ancho="90px" alto="14px" />
+            <div class="datos">
+              {#each Array(4) as _, k (k)}<Esqueleto alto="44px" radio="14px" />{/each}
+            </div>
+          </section>
+        {/each}
+      </div>
+    {:else}
+      <div class="estado-vacio" role="alert">
+        <p>{error ?? "No se encontró a este candidato en la vacante."}</p>
+        {#if alReintentar}
+          <button type="button" class="boton-secundario" onclick={alReintentar}>
+            Reintentar
+          </button>
+        {/if}
+      </div>
+    {/if}
   {:else}
     <section class="tarjeta cabecera">
       <img class="avatar" src={candidato.fotoUrl} alt={candidato.nombre} />
@@ -315,6 +347,38 @@
     flex-wrap: wrap;
   }
 
+  /* Lo que va llegando entra en cascada, como en el resto de la app. */
+  .pagina > :global(*) {
+    animation: entrada 0.45s cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+
+  .pagina > :global(:nth-child(2)) {
+    animation-delay: 40ms;
+  }
+
+  .pagina > :global(:nth-child(3)) {
+    animation-delay: 90ms;
+  }
+
+  .pagina > :global(:nth-child(4)) {
+    animation-delay: 140ms;
+  }
+
+  .pagina > :global(:nth-child(5)) {
+    animation-delay: 190ms;
+  }
+
+  .pagina > :global(:nth-child(n + 6)) {
+    animation-delay: 240ms;
+  }
+
+  @keyframes entrada {
+    from {
+      opacity: 0;
+      transform: translateY(12px);
+    }
+  }
+
   .tarjeta {
     background: #ffffff;
     border-radius: 22px;
@@ -516,6 +580,14 @@
     height: 100%;
     border-radius: inherit;
     background: var(--color-primario);
+    transform-origin: left;
+    animation: crecer 0.8s 0.2s cubic-bezier(0.32, 0.72, 0, 1) both;
+  }
+
+  @keyframes crecer {
+    from {
+      transform: scaleX(0);
+    }
   }
 
   .rejilla-dos {
@@ -546,7 +618,7 @@
   .datos {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
-    gap: 10px 16px;
+    gap: 8px;
     margin: 0;
   }
 
@@ -555,6 +627,9 @@
     flex-direction: column;
     gap: 2px;
     min-width: 0;
+    padding: 9px 12px;
+    border-radius: 14px;
+    background: var(--color-fondo-soft);
   }
 
   dt {
@@ -734,6 +809,10 @@
 
   .boton-secundario,
   .boton-descarga {
+    transition:
+      background-color 0.2s ease,
+      color 0.2s ease,
+      opacity 0.2s ease;
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -745,7 +824,6 @@
     font-weight: 600;
     cursor: pointer;
     text-decoration: none;
-    transition: var(--transicion-vuesax);
   }
 
   .documento .boton-secundario {
@@ -758,8 +836,18 @@
   }
 
   .boton-secundario:hover {
-    background: rgba(var(--vs-primary-raw), 0.14);
+    background: rgba(var(--vs-primary-raw), 0.12);
     color: var(--color-primario);
+  }
+
+  .boton-secundario:focus-visible,
+  .boton-descarga:focus-visible {
+    outline: 2px solid var(--color-primario);
+    outline-offset: 2px;
+  }
+
+  .boton-descarga:hover {
+    opacity: 0.9;
   }
 
   .estado-vacio {
@@ -797,6 +885,13 @@
   @keyframes girar {
     to {
       transform: rotate(360deg);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .pagina > :global(*),
+    .relleno {
+      animation: none;
     }
   }
 

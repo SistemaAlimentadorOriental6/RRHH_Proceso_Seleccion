@@ -40,6 +40,18 @@ func TestTelefonosEnTexto(t *testing.T) {
 	}
 }
 
+func TestNormalizarCelular(t *testing.T) {
+	for entrada, quiero := range map[string]string{
+		"+57 314 551 5276": "3145515276", "0057 3145515276": "3145515276", "573145515276": "3145515276",
+		"(314) 551-5276": "3145515276", "6044441234": "", "+57 604 444 1234": "", "12345": "", "": "",
+		"5712345678": "", // 10 dígitos que empiezan por 57 no son un celular con prefijo
+	} {
+		if got := NormalizarCelular(entrada); got != quiero {
+			t.Errorf("NormalizarCelular(%q) = %q; quería %q", entrada, got, quiero)
+		}
+	}
+}
+
 func TestExtraerContacto(t *testing.T) {
 	casos := []struct {
 		nombre, texto, cedula string
@@ -50,6 +62,7 @@ func TestExtraerContacto(t *testing.T) {
 		{"cedula no es celular", "CC 3091095116", "3.091.095.116", ContactoCV{}},
 		{"numero largo no es celular", "ref 13112345678901", "", ContactoCV{}},
 		{"correo invalido", "a@b", "", ContactoCV{}},
+		{"un fijo vale como teléfono en la lectura amplia", "Tel 604 444 1234", "", ContactoCV{"", "6044441234"}},
 	}
 	for _, c := range casos {
 		if got := ExtraerContacto(c.texto, c.cedula); got != c.quiero {

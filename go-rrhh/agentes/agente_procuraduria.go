@@ -287,11 +287,14 @@ func (a *AgenteProcuraduria) consultarUnaVez(ctx context.Context, cedula, nombre
 	taskCtx, cancelTimeout := context.WithTimeout(taskCtx, 60*time.Second)
 	defer cancelTimeout()
 
+	defer registrarMovimiento(ctx, taskCtx, "procuraduria_fin")
+
 	if err := chromedp.Run(taskCtx,
 		chromedp.Navigate(a.cfg.URLProcuraduria),
 		chromedp.WaitVisible("#ddlTipoID", chromedp.ByID),
 		chromedp.SetValue("#ddlTipoID", "1", chromedp.ByID),
 		chromedp.SetValue("#txtNumID", cedula, chromedp.ByID),
+		accionMovimiento(ctx, "procuraduria_formulario"),
 	); err != nil {
 		return nil, fmt.Errorf("error al conectar con formulario de Procuraduría: %w", err)
 	}
@@ -326,6 +329,7 @@ func (a *AgenteProcuraduria) consultarUnaVez(ctx context.Context, cedula, nombre
 	var texto string
 	if err := chromedp.Run(taskCtx,
 		chromedp.SetValue("#txtRespuestaPregunta", respuesta, chromedp.ByID),
+		accionMovimiento(ctx, "procuraduria_respuesta"),
 		chromedp.Click("#btnConsultar", chromedp.ByID),
 	); err != nil {
 		return nil, fmt.Errorf("error al ejecutar consulta en Procuraduría: %w", err)

@@ -19,17 +19,11 @@ type ContactoCV struct {
 
 // ExtraerContacto toma el primer correo válido y el primer teléfono del texto (un celular tiene
 // prioridad sobre un fijo). cedula (opcional) evita confundir el documento de identidad —que también
-// son 10 dígitos— con un celular.
+// son 10 dígitos— con un celular. Es la lectura amplia (mostrar, decidir si un texto trae datos); para
+// guardar el contacto sin revisión humana se usa ExtraerContactoPropio.
 // shortcut: solo teléfonos colombianos (celular 3XX y fijo 60X), otros formatos se ignoran; ampliar al soportar otros países.
 func ExtraerContacto(texto, cedula string) ContactoCV {
-	var c ContactoCV
-	for _, m := range reCorreo.FindAllString(texto, -1) {
-		if dir, err := mail.ParseAddress(m); err == nil {
-			c.Correo = strings.ToLower(dir.Address)
-			break
-		}
-	}
-
+	c := ContactoCV{Correo: primerCorreo(texto)}
 	celulares, fijos := TelefonosEnTexto(texto, cedula)
 	switch {
 	case len(celulares) > 0:
@@ -38,6 +32,24 @@ func ExtraerContacto(texto, cedula string) ContactoCV {
 		c.Telefono = fijos[0]
 	}
 	return c
+}
+
+func primerCorreo(texto string) string {
+	for _, m := range reCorreo.FindAllString(texto, -1) {
+		if dir, err := mail.ParseAddress(m); err == nil {
+			return strings.ToLower(dir.Address)
+		}
+	}
+	return ""
+}
+
+// NormalizarCelular deja un celular colombiano como 10 dígitos sin prefijo de país ("+57 314 551
+// 5276" → "3145515276"); devuelve "" si no es un celular (un fijo, la cédula o basura).
+func NormalizarCelular(s string) string {
+	if tipo, num := clasificarTelefono(soloDigitos(s)); tipo == 'c' {
+		return num
+	}
+	return ""
 }
 
 // TelefonosEnTexto devuelve, sin repetir y en orden de aparición, los celulares y los fijos

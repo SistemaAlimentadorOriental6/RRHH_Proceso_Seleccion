@@ -41,6 +41,43 @@ interface Vuelo {
  */
 export const despachados = new SvelteSet<string>();
 
+export interface CandidatoDespachable {
+  identidadEstable?: string | null;
+  slugUnico?: string | null;
+  slugLegacy?: string | null;
+  slug?: string | null;
+}
+
+/** Prioriza identidadEstable para evitar colisiones cuando cambia el índice, con fallback a slug. */
+export function claveDespachoCandidato(candidato: CandidatoDespachable | string): string {
+  if (typeof candidato === 'string') return candidato;
+  return (
+    candidato.identidadEstable ||
+    candidato.slugUnico ||
+    candidato.slugLegacy ||
+    candidato.slug ||
+    ''
+  );
+}
+
+export function estaDespachado(candidato: CandidatoDespachable | string): boolean {
+  if (typeof candidato === 'string') return despachados.has(candidato);
+  const clave = claveDespachoCandidato(candidato);
+  if (clave && despachados.has(clave)) return true;
+  if (candidato.slug && despachados.has(candidato.slug)) return true;
+  if (candidato.slugLegacy && despachados.has(candidato.slugLegacy)) return true;
+  return false;
+}
+
+export function marcarDespachado(candidato: CandidatoDespachable | string): void {
+  const clave = claveDespachoCandidato(candidato);
+  if (clave) despachados.add(clave);
+}
+
+export function reiniciarDespachados(): void {
+  despachados.clear();
+}
+
 /** Reactivo: el avatar lo observa para despertar su bucle y reaccionar. */
 export const vuelo = $state<{ activo: boolean; fase: Fase | null; modo: ModoLlevar | null }>({
   activo: false,
@@ -88,6 +125,8 @@ export function llevarTarjeta(
   const r = tarjeta.getBoundingClientRect();
   const clon = tarjeta.cloneNode(true) as HTMLElement;
   clon.removeAttribute('data-slug');
+  clon.removeAttribute('data-identidad');
+  clon.removeAttribute('data-postulacion');
   Object.assign(clon.style, {
     position: 'fixed',
     left: '0',

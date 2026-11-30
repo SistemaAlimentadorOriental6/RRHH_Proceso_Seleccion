@@ -104,14 +104,11 @@ func TestReanalizarDescartados(t *testing.T) {
 		t.Errorf("omitidos: %+v", res.Omitidos)
 	}
 
-	res = pedirCon("/api/descartados/reanalizar")
-	if res.Simulado || res.Encolados != 1 || len(falso.encolados) != 1 || falso.encolados[0] != "p-ana" {
-		t.Fatalf("reanálisis: %+v (encolados %v)", res, falso.encolados)
-	}
-	select {
-	case <-c.despertar:
-	default:
-		t.Error("debía despertar al trabajador de segundo plano")
+	// Quien ya tiene dictamen no se revalida: no se encola a nadie.
+	negado := httptest.NewRecorder()
+	c.ManejarReanalizarDescartados(negado, httptest.NewRequest(http.MethodPost, "/api/descartados/reanalizar", nil))
+	if negado.Code != http.StatusConflict || len(falso.encolados) != 0 {
+		t.Fatalf("reanálisis: código %d (encolados %v)", negado.Code, falso.encolados)
 	}
 
 	// Sin base de datos no hay nada que reanalizar.

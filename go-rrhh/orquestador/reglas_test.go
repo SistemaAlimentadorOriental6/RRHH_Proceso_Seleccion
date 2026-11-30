@@ -120,8 +120,8 @@ func evaluada(version int, apto, pendiente bool) *modelos.EvaluacionIdoneidad {
 	return &modelos.EvaluacionIdoneidad{ReglaVersion: version, EsApto: apto, VerificacionPendiente: pendiente, DescarteTemprano: !apto && !pendiente}
 }
 
-// Las reglas nuevas solo valen para las personas nuevas: quien ya tuvo dictamen, aunque se le fuerce el
-// análisis, se evalúa con las reglas que tenía; quien quedó pendiente sí entra con las vigentes.
+// Las reglas nuevas solo valen para las personas nuevas: quien ya tuvo dictamen no se vuelve a validar
+// ni forzando; quien quedó pendiente sí entra con las vigentes.
 func TestReglasNuevasSoloParaPersonasNuevas(t *testing.T) {
 	base := &baseReglasFalsa{
 		vigente:  reglasV2, // se guardaron parámetros nuevos que aceptan mujeres
@@ -136,7 +136,10 @@ func TestReglasNuevasSoloParaPersonasNuevas(t *testing.T) {
 	}
 	analizarCon(t, base, []string{"Maria Antes", "Laura Pendiente", "Diana Nueva", "Carlos Nuevo"}, OpcionesAnalisis{Forzar: true}, validadoresQueCumplen(nil))
 
-	quiero := map[string]int{"Maria Antes": 1, "Laura Pendiente": 2, "Diana Nueva": 2, "Carlos Nuevo": 2}
+	if _, ok := base.guardado["Maria Antes"]; ok {
+		t.Error("Maria Antes ya tenía dictamen: forzar no la vuelve a evaluar")
+	}
+	quiero := map[string]int{"Laura Pendiente": 2, "Diana Nueva": 2, "Carlos Nuevo": 2}
 	for nombre, v := range quiero {
 		if got := base.guardado[nombre]; got != v {
 			t.Errorf("%s se evaluó con reglas v%d, se esperaba v%d", nombre, got, v)
@@ -354,3 +357,9 @@ func TestTextoMeses(t *testing.T) {
 		}
 	}
 }
+
+func (b *baseReglasFalsa) ReservarCedula(context.Context, modelos.OfertaLaboral, *modelos.Candidato) (*modelos.Omision, error) {
+	return nil, nil
+}
+
+func (b *baseReglasFalsa) LiberarCedula(context.Context, modelos.OfertaLaboral, *modelos.Candidato) error { return nil }

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"go-rrhh/modelos"
+	"go-rrhh/utilidades"
 )
 
 var hoyPrueba = time.Date(2026, 10, 22, 0, 0, 0, 0, time.UTC)
@@ -19,12 +20,12 @@ func exp(duraciones ...string) []modelos.ExperienciaLaboral {
 
 func TestMesesDeDuracion(t *testing.T) {
 	for d, quiero := range map[string]int{"1 año y 11 meses": 23, "5 años, 8 meses": 68, "9 meses": 9, "1 mes": 1, "3 años": 36, "2 AÑOS Y 3 MESES": 27} {
-		if got, ok := mesesDeDuracion(d); !ok || got != quiero {
+		if got, ok := utilidades.MesesDeDuracion(d); !ok || got != quiero {
 			t.Errorf("%q = %d (%v); quería %d", d, got, ok, quiero)
 		}
 	}
 	for _, d := range []string{"", "2 semanas", "actualmente"} {
-		if _, ok := mesesDeDuracion(d); ok {
+		if _, ok := utilidades.MesesDeDuracion(d); ok {
 			t.Errorf("%q no es medible", d)
 		}
 	}
@@ -92,12 +93,30 @@ func TestEstabilidadUsaLasFechasNoLaCuentaDeLaIA(t *testing.T) {
 	if e[0].Duracion != "1 año y 11 meses" {
 		t.Errorf("la duración debe quedar calculada con las fechas: %q", e[0].Duracion)
 	}
-	if m, ok := mesesEntre("2024-11", "2024-10", hoyPrueba); ok || m != 0 {
+	if m, ok := utilidades.MesesEntre("2024-11", "2024-10", hoyPrueba); ok || m != 0 {
 		t.Error("un fin anterior al inicio no es válido")
 	}
 	for meses, quiero := range map[int]string{1: "1 mes", 8: "8 meses", 12: "1 año", 24: "2 años", 23: "1 año y 11 meses", 38: "3 años y 2 meses"} {
 		if got := textoDuracion(meses); got != quiero {
 			t.Errorf("textoDuracion(%d) = %q; quería %q", meses, got, quiero)
 		}
+	}
+}
+
+// Un modelo pequeño deja "sin dato" en las permanencias aunque la hoja de vida las traiga: se completan desde el texto.
+func TestAjustarCompletaExperienciaYNormativoLimpio(t *testing.T) {
+	cv := "Experiencia laboral Empresa: Coopetransa Cargo: Conductor bus alimentador Tiempo laborado: 2 años 6 meses " +
+		"Empresa: Cootransmon Cargo: Conductor Tiempo laborado: 3 años Empresa: San Martin S.A.S Cargo: Conductor Tiempo laborado: 1 año 8 meses"
+	ev := &modelos.EvaluacionIA{ScoreConduccionNormativo: 0, Experiencia: []modelos.ExperienciaLaboral{{Empresa: "Coopetransa", Duracion: "sin dato"}}}
+	cand := modelos.RegistroApto{
+		Runt:  &modelos.ResultadoRunt{ConductorActivo: true, Licencias: []modelos.LicenciaRunt{{}}},
+		Simit: &modelos.ResultadoSimit{PazYSalvo: true},
+	}
+	ajustarEvaluacion(ev, cand, cv)
+	if ev.ScoreConduccionNormativo < 25 {
+		t.Errorf("normativo %d, quiero al menos 25 con RUNT y SIMIT limpios", ev.ScoreConduccionNormativo)
+	}
+	if ev.ScoreEstabilidad < 17 {
+		t.Errorf("estabilidad %d, quiero 17 o más con permanencias de 2,5 / 3 / 1,7 años (%+v)", ev.ScoreEstabilidad, ev.Experiencia)
 	}
 }

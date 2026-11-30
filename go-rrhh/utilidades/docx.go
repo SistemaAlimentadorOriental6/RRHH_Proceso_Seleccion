@@ -16,6 +16,7 @@ const limiteDocx = 20 << 20
 // ExtraerTextoDocx devuelve el texto de un documento de Word (.docx). Un .docx es un ZIP cuyo
 // contenido está en word/document.xml. Los .doc antiguos (binarios) no se soportan.
 func ExtraerTextoDocx(ruta string) (string, error) {
+	Materializar(ruta)
 	zr, err := zip.OpenReader(ruta)
 	if err != nil {
 		return "", fmt.Errorf("no es un .docx válido: %w", err)

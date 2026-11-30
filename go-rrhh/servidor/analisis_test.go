@@ -67,7 +67,18 @@ func montarControladorAnalisis(t *testing.T, fuente FuenteOfertas, validadores o
 		return orquestador.NuevoAnalizadorConValidadores(cfg, f, o, rep, validadores)
 	}
 	t.Cleanup(ctrl.Detener)
+	permitirPortalEnPrueba(t, ctrl)
 	return ctrl, &ServidorWeb{controlador: ctrl}
+}
+
+// permitirPortalEnPrueba abre Computrabajo para las pruebas del análisis (producción usa la política
+// estricta) y deja la lista de vacantes leída, como la dejaría una ventana programada.
+func permitirPortalEnPrueba(t *testing.T, ctrl *ControladorRRHH) {
+	t.Helper()
+	ctrl.ConPoliticaAcceso(politicaPermisivaPrueba{})
+	if _, err := ctrl.consultarVacantesComputrabajo(context.Background(), false); err != nil {
+		t.Fatalf("lectura de la lista de vacantes: %v", err)
+	}
 }
 
 func TestAnalisisSSEDescarteTemprano(t *testing.T) {
@@ -260,9 +271,8 @@ func TestJobSoloUnoALaVez(t *testing.T) {
 		t.Errorf("otra vacante con un job activo debe dar 409 con el job: %d %s", rr.Code, rr.Body.String())
 	}
 
-	// La lista de vacantes no abre Chrome mientras corre un análisis. Sin caché igual responde (con la
-	// vacante en análisis) en vez de dejar la pantalla sin nada.
-	if rr = pedir(h, "GET", "/api/computrabajo/vacantes", nil); rr.Code != 200 || rr.Header().Get("X-Vacantes-Fuente") != "parcial-analisis-en-curso" {
+	// La lista de vacantes no abre Chrome mientras corre un análisis: se sirve lo guardado.
+	if rr = pedir(h, "GET", "/api/computrabajo/vacantes", nil); rr.Code != 200 || rr.Header().Get("X-Vacantes-Fuente") != "cache-programada" {
 		t.Errorf("vacantes durante un análisis sin caché: código %d", rr.Code)
 	}
 	ctrl.guardarOfertasEnCache([]ofertaConConteo{{OfertaLaboral: modelos.OfertaLaboral{Titulo: "X", ID: "AAAAAAAA1111"}}})
@@ -373,10 +383,10 @@ func TestAnalisisConsultaCaidaQuedaPendiente(t *testing.T) {
 		t.Error("ErrorProceso debe marcar al candidato para reintentarlo")
 	}
 
-	// Reanálisis: al no ser un dictamen firme, no sale de la caché.
-	antes := llamadasAdres.Load()
+	// Reanálisis: al no ser un dictamen firme, no sale de la caché y reintenta la etapa fallida.
+	antes := llamadasSimit.Load()
 	_ = pedir(h, "GET", ruta, nil)
-	if llamadasAdres.Load() == antes {
+	if llamadasSimit.Load() == antes {
 		t.Error("el candidato pendiente debía reprocesarse, no tomarse de la caché")
 	}
 }

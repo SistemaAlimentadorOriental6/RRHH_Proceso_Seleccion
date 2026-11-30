@@ -1,32 +1,54 @@
-<script lang="ts">
-  import { onMount } from "svelte";
+﻿<script lang="ts">
+  import { onMount, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
   import { flip } from "svelte/animate";
   import { fade, fly, slide } from "svelte/transition";
   import { cubicInOut, cubicOut } from "svelte/easing";
   import toast from "svelte-french-toast";
   import { HugeiconsIcon } from "@hugeicons/svelte";
-  import { Cancel01Icon, Leaf01Icon, ReloadIcon, Alert02Icon } from "@hugeicons/core-free-icons";
-  import { destinoMenu, llevarTarjeta } from "../servicios/descarteAnimado.svelte";
+  import {
+    Cancel01Icon,
+    Leaf01Icon,
+    ReloadIcon,
+    Alert02Icon,
+  } from "@hugeicons/core-free-icons";
+  import Esqueleto from "../../../compartido/componentes/Esqueleto.svelte";
   import InfoParametros from "../../configuracion/componentes/InfoParametros.svelte";
-  import type { CandidatoEnVivo } from "../modelos/analisisEnVivo";
-  import { almacenRrhh, veredictoDe } from "../servicios/almacenAnalisis.svelte";
-  import { reanalizarDescartados, type ResumenReanalisis } from "../servicios/reanalisis";
+  import type {
+    CandidatoEnVivo,
+    ResumenReanalisis,
+  } from "../contratos/modelosCandidatos";
+  import { veredictoDe } from "../dominio/evaluacionEtapas";
+  import { claveRutaCandidato } from "../dominio/identidadCandidato";
+  import { almacenCandidatosVacante } from "../estado/almacenCandidatosVacante.svelte";
+  import { almacenEjecucionAnalisis } from "../estado/almacenEjecucionAnalisis.svelte";
+  import { almacenVacantes } from "../estado/almacenVacantes.svelte";
+  import { destinoMenu, llevarTarjeta } from "../servicios/descarteAnimado.svelte";
+  import { reanalizarDescartados } from "../servicios/reanalisis";
   import AvatarAnalisis from "../componentes/AvatarAnalisis.svelte";
-  import TarjetaPersona from "../componentes/TarjetaPersona.svelte";
+  import TarjetaCandidatoBase from "../componentes/TarjetaCandidatoBase.svelte";
 
   interface Propiedades {
-    /** descartados: los que el análisis descartó; semillero: los que no cumplen alguna regla pero se guardan para después. */
     tipo?: "descartados" | "semillero" | "pendientes";
     alAbrirFlujoCandidato: (idVacante: string, slugCandidato: string) => void;
-    alAbrirResultadosCandidato: (idVacante: string, slugCandidato: string) => void;
+    alAbrirResultadosCandidato: (
+      idVacante: string,
+      slugCandidato: string,
+    ) => void;
     alIrAReclutamiento: () => void;
   }
-  let { tipo = "descartados", alAbrirFlujoCandidato, alAbrirResultadosCandidato, alIrAReclutamiento }: Propiedades = $props();
+
+  let {
+    tipo = "descartados",
+    alAbrirFlujoCandidato,
+    alAbrirResultadosCandidato,
+    alIrAReclutamiento,
+  }: Propiedades = $props();
 
   const esSemillero = $derived(tipo === "semillero");
   const esPendientes = $derived(tipo === "pendientes");
   const esDescartados = $derived(tipo === "descartados");
+
   const textos = $derived(
     esPendientes
       ? {
@@ -37,86 +59,145 @@
           nombre: "pendientes",
         }
       : esSemillero
-      ? {
-          titulo: "Semillero",
-          insignia: "Para futuras vacantes",
-          resumen: "No cumplen alguna regla (edad mínima, EPS, RUNT o SIMIT), pero nada los descarta.",
-          nombre: "semilleros",
-        }
-      : {
-          titulo: "Descartados",
-          insignia: "Rechazados por el análisis",
-          resumen: "Hojas de vida que no cumplen los parámetros de aceptación. Las nuevas llegan aquí solas.",
-          nombre: "descartados",
-        },
+        ? {
+            titulo: "Semillero",
+            insignia: "Para futuras vacantes",
+            resumen:
+              "No cumplen alguna regla (edad mínima, EPS, RUNT o SIMIT), pero nada los descarta.",
+            nombre: "semilleros",
+          }
+        : {
+            titulo: "Descartados",
+            insignia: "Rechazados por el análisis",
+            resumen:
+              "Hojas de vida que no cumplen los parámetros de aceptación. Las nuevas llegan aquí solas.",
+            nombre: "descartados",
+          },
   );
 
   let textoBusqueda = $state("");
+  /** Escapa un valor para usarlo dentro de un selector de atributo (jsdom no implementa CSS.escape). */
+  function escaparSelector(valor: string): string {
+    return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+      ? CSS.escape(valor)
+      : valor.replace(/([\\"])/g, "\\$1");
+  }
+
 
   onMount(() => {
-    void almacenRrhh.asegurarVacantes();
-    void almacenRrhh.cargarReanalisis();
+    void almacenEjecucionAnalisis.cargarReanalisis();
   });
 
-  // Cada vacante (o el grupo Operador / Conductor) lee lo ya guardado de sus candidatos.
   $effect(() => {
-    if (almacenRrhh.vacantes.length === 0) return;
-    for (const v of almacenRrhh.vacantes) void almacenRrhh.sesion(v.id).cargarGuardados();
+    const tipoActual = tipo;
+    untrack(() => {
+      void (async () => {
+        await almacenVacantes.asegurarCargado();
+        await almacenCandidatosVacante.cargarTransversalPorEstado(tipoActual);
+      })();
+    });
   });
 
-  interface Persona {
+  interface PersonaTransversal {
     vacanteId: string;
     idsVacantes: string[];
     vacanteTitulo: string;
     candidato: CandidatoEnVivo;
   }
 
-  // ---- Segunda oportunidad (solo Descartados) ----
   let resumen = $state<ResumenReanalisis | null>(null);
   let consultando = $state(false);
-  /** Postulaciones en la cola de reanálisis: es la del servidor, la misma para todos los usuarios. */
-  const enCola = almacenRrhh.reanalisis;
-  /** En cola y ya vistas reanalizándose: su tarjeta se queda aquí hasta que Adi la lleva a su nuevo lugar. */
+  const enCola = almacenEjecucionAnalisis.reanalisis;
   const rescatando = new SvelteSet<string>();
-  /** Su copia va en brazos de Adi: la tarjeta real se oculta para no verse dos veces. */
   const volando = new SvelteSet<string>();
   const programados = new Set<string>();
-  const idDe = (c: CandidatoEnVivo) => c.resultado?.postulacion_id ?? "";
 
-  // Quien se está reanalizando sigue en la lista hasta que termina: si sale semillero o reclutado, Adi se lo lleva.
-  const personas = $derived.by((): Persona[] => {
-    const buscado = esSemillero ? "semillero" : esPendientes ? "pendiente" : "no_apto";
-    const lista: Persona[] = [];
-    for (const v of almacenRrhh.vacantes) {
-      for (const candidato of almacenRrhh.sesion(v.id).candidatos) {
-        const veredicto = veredictoDe(candidato);
-        const id = idDe(candidato);
-        // Pendientes: quien completó sus datos se reanaliza y se queda hasta que Adi se lo lleva.
-        const reanalizando =
-          !esSemillero && (rescatando.has(id) || (esDescartados && enCola.has(id) && veredicto === "analizando"));
-        if (veredicto === buscado || reanalizando) {
-          lista.push({ vacanteId: v.id, idsVacantes: v.ids_miembros ?? [v.id], vacanteTitulo: v.titulo, candidato });
-        }
+  const idDe = (c: CandidatoEnVivo) =>
+    c.postulacionId ?? c.resultado?.postulacion_id ?? c.identidadEstable;
+
+  function resolverContextoVacante(c: CandidatoEnVivo): {
+    vacanteId: string;
+    idsVacantes: string[];
+    vacanteTitulo: string;
+  } {
+    const ofertaId = c.ofertaId || c.resultado?.oferta_id || "";
+    const elemento = ofertaId
+      ? almacenVacantes.vacantePorId(ofertaId)
+      : almacenVacantes.vacantes[0];
+    const vacanteId = elemento?.id ?? (ofertaId || "grupo-operador-conductor");
+    const idsVacantes =
+      elemento && elemento.idsMiembros.length > 0
+        ? elemento.idsMiembros
+        : [ofertaId || vacanteId];
+    const vacanteTitulo =
+      c.ofertaTitulo ||
+      c.resultado?.oferta_titulo ||
+      elemento?.titulo ||
+      "Vacante";
+    return { vacanteId, idsVacantes, vacanteTitulo };
+  }
+
+  const personas = $derived.by((): PersonaTransversal[] => {
+    if (almacenCandidatosVacante.alcanceId !== `transversal:${tipo}`) {
+      return [];
+    }
+    const buscado = esSemillero
+      ? "semillero"
+      : esPendientes
+        ? "pendiente"
+        : "no_apto";
+
+    const lista: PersonaTransversal[] = [];
+    for (const candidato of almacenCandidatosVacante.candidatos) {
+      const veredicto = veredictoDe(candidato);
+      const id = idDe(candidato);
+      const reanalizando =
+        !esSemillero &&
+        (rescatando.has(id) ||
+          (esDescartados && enCola.has(id) && veredicto === "analizando"));
+
+      if (veredicto === buscado || reanalizando) {
+        const ctx = resolverContextoVacante(candidato);
+        lista.push({
+          ...ctx,
+          candidato,
+        });
       }
     }
-    // Los últimos en llegar primero; los que vienen de antes, por su orden.
+
     return lista.sort(
-      (a, b) => (b.candidato.terminadoEn ?? 0) - (a.candidato.terminadoEn ?? 0) || a.candidato.indice - b.candidato.indice,
+      (a, b) =>
+        (b.candidato.terminadoEn ?? 0) - (a.candidato.terminadoEn ?? 0) ||
+        a.candidato.indice - b.candidato.indice,
     );
   });
 
   const visibles = $derived.by(() => {
     const termino = textoBusqueda.trim().toLowerCase();
     if (!termino) return personas;
-    return personas.filter(({ candidato: c }) => c.nombre.toLowerCase().includes(termino) || c.cedula.includes(termino));
+    return personas.filter(
+      ({ candidato: c }) =>
+        c.nombre.toLowerCase().includes(termino) ||
+        c.cedula.toLowerCase().includes(termino),
+    );
   });
 
-  const cargando = $derived(almacenRrhh.cargando || almacenRrhh.vacantes.some((v) => almacenRrhh.sesion(v.id).cargandoGuardados));
-  const vacantesConPersonas = $derived(new Set(personas.map((p) => p.vacanteId)).size);
+  const cargando = $derived(
+    almacenVacantes.cargando ||
+      almacenCandidatosVacante.alcanceId !== `transversal:${tipo}` ||
+      almacenCandidatosVacante.estadoCarga === "inicial" ||
+      almacenCandidatosVacante.estadoCarga === "cargando",
+  );
 
-  // El avatar trabaja mientras alguien de la lista se reanaliza (y un momento después, para reaccionar al
-  // resultado) y duerme el resto del tiempo.
-  const reanalizandoAhora = $derived(personas.some((p) => p.candidato.fase === "analizando") || rescatando.size > 0);
+  const vacantesConPersonas = $derived(
+    new Set(personas.map((p) => p.vacanteId)).size,
+  );
+
+  const reanalizandoAhora = $derived(
+    personas.some((p) => p.candidato.fase === "analizando") ||
+      rescatando.size > 0,
+  );
+
   let trabajando = $state(false);
   $effect(() => {
     if (reanalizandoAhora) {
@@ -126,19 +207,19 @@
     const t = setTimeout(() => (trabajando = false), 4000);
     return () => clearTimeout(t);
   });
+
   const sesionAvatar = $derived({
     activo: trabajando,
     estado: trabajando ? "en_curso" : "inactivo",
     candidatos: personas.map((p) => p.candidato),
   });
 
-  // Un descartado en cola que termina su reanálisis: si ahora cumple (reclutado P1) o queda para semillero,
-  // Adi lleva su tarjeta a esa entrada del menú; si sigue descartado, se queda aquí.
   $effect(() => {
     for (const { candidato: c } of personas) {
       const id = idDe(c);
-      // Pendientes: todo el que se ve pendiente queda vigilado; si cambia de veredicto, Adi lo lleva.
-      if (esPendientes && id && veredictoDe(c) === "pendiente") rescatando.add(id);
+      if (esPendientes && id && veredictoDe(c) === "pendiente") {
+        rescatando.add(id);
+      }
       if (!enCola.has(id) && !rescatando.has(id)) continue;
       if (c.fase === "analizando") {
         rescatando.add(id);
@@ -149,7 +230,7 @@
         (!esPendientes || veredictoDe(c) !== "pendiente")
       ) {
         programados.add(id);
-        setTimeout(() => terminarRescate(c), 1500); // que se alcance a ver el resultado en la tarjeta
+        setTimeout(() => terminarRescate(c), 1500);
       }
     }
   });
@@ -162,14 +243,22 @@
       volando.delete(id);
       programados.delete(id);
     };
-    // Un pendiente que ya se verificó puede terminar descartado; un descartado reanalizado, no.
+
     const aDescartados = esPendientes && veredicto === "no_apto";
     if (veredicto !== "apto" && veredicto !== "semillero" && !aDescartados) {
-      salir(); // sigue descartado (o pendiente): su tarjeta se queda donde está
+      salir();
       return;
     }
-    const destino = veredicto === "apto" ? "validacion-logs" : veredicto === "semillero" ? "semillero" : "descartados";
-    const origen = esPendientes ? "ya se verificó:" : "ya no está descartado:";
+
+    const destino =
+      veredicto === "apto"
+        ? "validacion-logs"
+        : veredicto === "semillero"
+          ? "semillero"
+          : "descartados";
+    const origen = esPendientes
+      ? "ya se verificó:"
+      : "ya no está descartado:";
     toast.success(
       veredicto === "apto"
         ? esPendientes
@@ -179,12 +268,21 @@
           ? `${c.nombre} ${origen} pasa al Semillero.`
           : `${c.nombre} ${origen} pasa a Descartados.`,
     );
-    const tarjeta = document.querySelector<HTMLElement>(`.grilla-candidatos [data-postulacion="${CSS.escape(id)}"]`);
+
+    const tarjeta = document.querySelector<HTMLElement>(
+      `.grilla-candidatos [data-postulacion="${escaparSelector(id)}"]`,
+    );
     const resultado = tarjeta
-      ? llevarTarjeta(tarjeta, aDescartados ? "descartar" : "rescatar", () => destinoMenu(destino), salir)
+      ? llevarTarjeta(
+          tarjeta,
+          aDescartados ? "descartar" : "rescatar",
+          () => destinoMenu(destino),
+          salir,
+        )
       : "sin-animacion";
+
     if (resultado === "ocupado") {
-      setTimeout(() => terminarRescate(c), 600); // Adi lleva otra: espera su turno
+      setTimeout(() => terminarRescate(c), 600);
       return;
     }
     if (resultado === "iniciado") volando.add(id);
@@ -196,10 +294,17 @@
     try {
       resumen = await reanalizarDescartados(true);
       if (resumen.reanalizar.length === 0) {
-        toast(`Nadie cambiaría con los parámetros v${resumen.version}: no hay a quién reanalizar.`, { icon: "ℹ️" });
+        toast(
+          `Nadie cambiaría con los parámetros v${resumen.version}: no hay a quién reanalizar.`,
+          { icon: "ℹ️" },
+        );
       }
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "No se pudo calcular a quién reanalizar.");
+      toast.error(
+        e instanceof Error
+          ? e.message
+          : "No se pudo calcular a quién reanalizar.",
+      );
     } finally {
       consultando = false;
     }
@@ -209,7 +314,7 @@
     consultando = true;
     try {
       const r = await reanalizarDescartados(false);
-      await almacenRrhh.cargarReanalisis();
+      await almacenEjecucionAnalisis.cargarReanalisis();
       resumen = null;
       toast.success(
         r.encolados > 0
@@ -217,19 +322,35 @@
           : "Ya estaban en cola: se reanalizan en orden.",
       );
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "No se pudo poner en cola el reanálisis.");
+      toast.error(
+        e instanceof Error
+          ? e.message
+          : "No se pudo poner en cola el reanálisis.",
+      );
     } finally {
       consultando = false;
     }
   }
 </script>
 
-<div class="contenedor-vacantes" class:semillero={esSemillero} class:pendientes={esPendientes}>
+<div
+  class="contenedor-vacantes"
+  class:semillero={esSemillero}
+  class:pendientes={esPendientes}
+>
   <section class="panel-superior">
     <div class="textos">
       <div class="fila-insignia">
         <span class="insignia-modulo">
-          <HugeiconsIcon icon={esSemillero ? Leaf01Icon : esPendientes ? Alert02Icon : Cancel01Icon} size={13} strokeWidth={2.2} />
+          <HugeiconsIcon
+            icon={esSemillero
+              ? Leaf01Icon
+              : esPendientes
+                ? Alert02Icon
+                : Cancel01Icon}
+            size={13}
+            strokeWidth={2.2}
+          />
           <span>{textos.insignia}</span>
         </span>
       </div>
@@ -247,7 +368,12 @@
           <strong>{vacantesConPersonas}</strong>
         </div>
       </div>
-      <input type="search" class="buscador input-premium" placeholder="Buscar por nombre o cédula" bind:value={textoBusqueda} />
+      <input
+        type="search"
+        class="buscador input-premium"
+        placeholder="Buscar por nombre o cédula"
+        bind:value={textoBusqueda}
+      />
       {#if esDescartados}
         <InfoParametros />
         <button
@@ -258,30 +384,62 @@
           onclick={calcular}
         >
           <HugeiconsIcon icon={ReloadIcon} size={14} strokeWidth={2.2} />
-          <span>{consultando && !resumen ? "Calculando…" : "Reanalizar con parámetros nuevos"}</span>
+          <span>
+            {consultando && !resumen
+              ? "Calculando…"
+              : "Reanalizar con parámetros nuevos"}
+          </span>
         </button>
       {/if}
     </div>
   </section>
 
+  {#if almacenCandidatosVacante.errorCarga}
+    <div class="caja-aviso caja-error" role="alert">
+      <HugeiconsIcon icon={Alert02Icon} size={18} strokeWidth={2} />
+      <div>
+        <strong>No se pudieron cargar todos los candidatos</strong>
+        <p>{almacenCandidatosVacante.errorCarga}</p>
+      </div>
+      <button
+        type="button"
+        class="boton-secundario"
+        onclick={() =>
+          void almacenCandidatosVacante.cargarTransversalPorEstado(tipo)}
+      >
+        <HugeiconsIcon icon={ReloadIcon} size={14} strokeWidth={2} />
+        <span>Reintentar</span>
+      </button>
+    </div>
+  {/if}
+
   {#if resumen && resumen.reanalizar.length > 0}
-    <section class="caja-reanalisis" transition:slide={{ duration: 300 }} aria-label="Reanalizar descartados">
+    <section
+      class="caja-reanalisis"
+      transition:slide={{ duration: 300 }}
+      aria-label="Reanalizar descartados"
+    >
       <div class="encabezado-reanalisis">
         <HugeiconsIcon icon={Alert02Icon} size={18} strokeWidth={2} />
         <div>
           <strong>
-            {resumen.reanalizar.length} de {resumen.total} descartados podrían cambiar con los parámetros v{resumen.version}
+            {resumen.reanalizar.length} de {resumen.total} descartados podrían cambiar
+            con los parámetros v{resumen.version}
           </strong>
           <p>
-            Solo se reanaliza a quien podría salir distinto. A los demás no se les consulta nada: con lo que ya se sabe de ellos
-            seguirían descartados.
+            Solo se reanaliza a quien podría salir distinto. A los demás no se
+            les consulta nada: con lo que ya se sabe de ellos seguirían
+            descartados.
           </p>
         </div>
       </div>
       {#if resumen.omitidos.length > 0}
         <div class="omitidos">
           {#each resumen.omitidos as o (o.motivo)}
-            <span class="chip-omitido"><strong>{o.cantidad}</strong> {o.motivo}</span>
+            <span class="chip-omitido">
+              <strong>{o.cantidad}</strong>
+              {o.motivo}
+            </span>
           {/each}
         </div>
       {/if}
@@ -289,7 +447,11 @@
         {#each resumen.reanalizar.slice(0, 8) as p (p.postulacion_id)}
           <li>
             <strong>{p.nombre}</strong>
-            <span>{p.regla_version ? `descartado con v${p.regla_version}` : "descartado antes de las versiones"} · {p.motivo}</span>
+            <span>
+              {p.regla_version
+                ? `descartado con v${p.regla_version}`
+                : "descartado antes de las versiones"} · {p.motivo}
+            </span>
           </li>
         {/each}
         {#if resumen.reanalizar.length > 8}
@@ -297,10 +459,26 @@
         {/if}
       </ul>
       <div class="acciones-reanalisis">
-        <button type="button" class="boton-secundario" disabled={consultando} onclick={() => (resumen = null)}>Cancelar</button>
-        <button type="button" class="boton-premium boton-reanalizar" disabled={consultando} onclick={confirmar}>
+        <button
+          type="button"
+          class="boton-secundario"
+          disabled={consultando}
+          onclick={() => (resumen = null)}
+        >
+          Cancelar
+        </button>
+        <button
+          type="button"
+          class="boton-premium boton-reanalizar"
+          disabled={consultando}
+          onclick={confirmar}
+        >
           <HugeiconsIcon icon={ReloadIcon} size={14} strokeWidth={2.2} />
-          <span>{consultando ? "Poniendo en cola…" : `Reanalizar a ${resumen.reanalizar.length}`}</span>
+          <span>
+            {consultando
+              ? "Poniendo en cola…"
+              : `Reanalizar a ${resumen.reanalizar.length}`}
+          </span>
         </button>
       </div>
     </section>
@@ -309,52 +487,106 @@
   <article class="tarjeta-vacante">
     <div class="cabecera-vacante">
       {#key tipo}
-        <AvatarAnalisis sesion={sesionAvatar} color={esSemillero ? "#3b82f6" : esPendientes ? "#f59e0b" : "#ef4444"} />
+        <AvatarAnalisis
+          sesion={sesionAvatar}
+          revisando={almacenEjecucionAnalisis.revisando}
+          color={esSemillero
+            ? "#3b82f6"
+            : esPendientes
+              ? "#f59e0b"
+              : "#ef4444"}
+        />
       {/key}
       <div class="info-vacante">
         <div class="fila-chips">
           <span class="chip chip-color">{personas.length} {textos.nombre}</span>
           {#if enCola.size > 0 && esDescartados}
-            <span class="chip chip-cola">{enCola.size} en cola para reanalizar</span>
+            <span class="chip chip-cola">
+              {enCola.size} en cola para reanalizar
+            </span>
           {/if}
         </div>
         <p class="texto-suave">{textos.resumen}</p>
       </div>
     </div>
 
-    {#if visibles.length === 0}
+    {#if visibles.length === 0 && cargando}
+      <div
+        class="grilla-candidatos"
+        aria-busy="true"
+        aria-label={`Cargando ${textos.nombre}`}
+      >
+        {#each Array(6) as _, i (i)}
+          <div class="tarjeta-persona">
+            <div class="esq-fila">
+              <Esqueleto ancho="70px" alto="20px" radio="999px" />
+              <Esqueleto ancho="30px" alto="20px" radio="999px" />
+            </div>
+            <div class="esq-fila">
+              <Esqueleto ancho="50px" alto="50px" radio="50%" />
+              <div class="esq-columna">
+                <Esqueleto ancho="75%" />
+                <Esqueleto ancho="45%" />
+              </div>
+            </div>
+            <div class="esq-columna">
+              <Esqueleto />
+              <Esqueleto ancho="75%" />
+              <Esqueleto ancho="45%" />
+            </div>
+          </div>
+        {/each}
+      </div>
+    {:else if visibles.length === 0}
       <div class="estado-vacio" in:fade={{ duration: 250 }}>
-        {#if cargando}
-          <span class="spinner"></span>
-          <p>Cargando {textos.nombre}…</p>
-        {:else if personas.length === 0}
+        {#if personas.length === 0}
           <p>Todavía no hay {textos.nombre}.</p>
-          <button type="button" class="boton-secundario" onclick={alIrAReclutamiento}>Ir a la validación de candidatos</button>
+          <button
+            type="button"
+            class="boton-secundario"
+            onclick={alIrAReclutamiento}
+          >
+            Ir a la validación de candidatos
+          </button>
         {:else}
           <p>Ninguno de los {textos.nombre} coincide con la búsqueda.</p>
         {/if}
       </div>
     {:else}
       <div class="grilla-candidatos">
-        {#each visibles as { vacanteId, idsVacantes, vacanteTitulo, candidato } (`${vacanteId}|${candidato.slug}`)}
+        {#each visibles as { vacanteId, idsVacantes, vacanteTitulo, candidato } (candidato.identidadEstable)}
+          {@const id = idDe(candidato)}
           <div
             class="tarjeta-persona"
             class:persona-activa={candidato.fase === "analizando"}
-            class:oculta={volando.has(idDe(candidato))}
-            data-postulacion={idDe(candidato)}
-            data-slug={candidato.slug}
+            class:oculta={volando.has(id)}
+            data-identidad={candidato.identidadEstable}
+            data-postulacion={id}
+            data-slug={claveRutaCandidato(candidato)}
             data-fase={candidato.fase}
             animate:flip={{ duration: 600, easing: cubicInOut }}
             in:fly={{ y: 24, duration: 350, easing: cubicOut }}
             out:fade={{ duration: 120 }}
           >
-            <TarjetaPersona
+            <TarjetaCandidatoBase
               {candidato}
               {vacanteTitulo}
               {idsVacantes}
-              enCola={enCola.has(idDe(candidato))}
-              alAbrirFlujo={() => alAbrirFlujoCandidato(vacanteId, candidato.slug)}
-              alAbrirResultados={() => alAbrirResultadosCandidato(vacanteId, candidato.slug)}
+              enColaReanalisis={enCola.has(id)}
+              mostrarGuardado={false}
+              mostrarOrden={false}
+              mostrarSintesisIa={false}
+              siempreMostrarResultados={true}
+              alAbrirFlujo={() =>
+                alAbrirFlujoCandidato(
+                  vacanteId,
+                  claveRutaCandidato(candidato),
+                )}
+              alAbrirResultados={() =>
+                alAbrirResultadosCandidato(
+                  vacanteId,
+                  claveRutaCandidato(candidato),
+                )}
             />
           </div>
         {/each}
@@ -364,7 +596,6 @@
 </div>
 
 <style>
-  /* Mismo diseño que la validación de candidatos (VistaVacantesEnVivo); el acento es rojo o azul. */
   .contenedor-vacantes {
     --acento: 239, 68, 68;
     --acento-texto: #d14343;
@@ -492,6 +723,32 @@
   .boton-reanalizar:disabled {
     opacity: 0.55;
     cursor: not-allowed;
+  }
+
+  .caja-aviso {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 18px;
+    border-radius: 18px;
+    background: rgba(245, 158, 11, 0.1);
+    color: #92590b;
+    font-size: 13px;
+    font-weight: 500;
+  }
+
+  .caja-error {
+    background: rgba(239, 68, 68, 0.08);
+    color: #b42323;
+  }
+
+  .caja-error div {
+    flex: 1;
+  }
+
+  .caja-error strong {
+    display: block;
+    margin-bottom: 2px;
   }
 
   .caja-reanalisis {
@@ -671,20 +928,18 @@
     font-weight: 500;
   }
 
-  .spinner {
-    display: inline-block;
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    border: 3px solid rgba(var(--vs-primary-raw), 0.2);
-    border-top-color: var(--color-primario);
-    animation: girar 0.8s linear infinite;
+  .esq-fila {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 13px;
   }
 
-  @keyframes girar {
-    to {
-      transform: rotate(360deg);
-    }
+  .esq-columna {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
   }
 
   .grilla-candidatos {
@@ -711,7 +966,6 @@
     box-shadow: 0 10px 28px -12px rgba(var(--acento), 0.3);
   }
 
-  /* La tarjeta real espera oculta mientras Adi lleva su copia. */
   .oculta {
     visibility: hidden;
   }
@@ -730,8 +984,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .persona-activa,
-    .spinner {
+    .persona-activa {
       animation: none;
     }
   }

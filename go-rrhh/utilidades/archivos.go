@@ -174,3 +174,20 @@ func RutaDentroDe(base, ruta string) (string, error) {
 	}
 	return rutaAbs, nil
 }
+
+// MaterializadorArchivos, si se asigna al arrancar, vuelve a bajar de S3 un archivo de candidato que ya no
+// está en disco (el disco es solo caché; S3 es la fuente de verdad). nil: todo queda como antes.
+var MaterializadorArchivos func(ruta string)
+
+// Materializar deja ruta en disco si falta y hay de dónde bajarla; los errores los registra quien lo asignó
+// y el lector sigue con su error normal de "archivo no encontrado".
+func Materializar(ruta string) {
+	f := MaterializadorArchivos
+	if f == nil || ruta == "" {
+		return
+	}
+	if _, err := os.Stat(ruta); err == nil {
+		return
+	}
+	f(ruta)
+}

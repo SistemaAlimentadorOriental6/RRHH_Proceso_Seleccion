@@ -3,6 +3,7 @@ package almacen
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -42,10 +43,45 @@ func identidad(c *modelos.Candidato) (clave, cedula string) {
 	return "", ""
 }
 
+// anotarOmisionTx deja la ficha repetida en la postulación de referencia. Si esa ficha ya tenía otra
+// postulación sin dictamen, es esa la que queda omitida (con sus enlaces revocados) y no se reapunta.
+func (a *Almacen) anotarOmisionTx(ctx context.Context, tx *sql.Tx, referencia, ofertaID []byte, urlDetalle, origen string, omision sql.NullString, momento time.Time) error {
+	propia, _, ok, err := resolverPostulacionPorFichaTx(ctx, tx, ofertaID, urlDetalle)
+	if err != nil {
+		return err
+	}
+	if !ok || string(propia) == string(referencia) {
+		return a.registrarFichaTx(ctx, tx, referencia, ofertaID, urlDetalle, origen, momento, false)
+	}
+	res, err := tx.ExecContext(ctx,
+		`UPDATE postulaciones SET etapa_actual = ?, omision = ?, verificacion_pendiente = 0, error_proceso = NULL,
+		   tipo_error_proceso = NULL, proximo_reintento_en = NULL, actualizado_en = ? WHERE id = ? AND dictamen = 'pendiente'`,
+		etapaOmitida, omision, momento, propia)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if err := exec(ctx, tx, `UPDATE evaluaciones_idoneidad SET vigente = 0 WHERE postulacion_id = ? AND vigente = 1`, propia); err != nil {
+		return err
+	}
+	return exec(ctx, tx,
+		`UPDATE solicitudes_datos SET estado = 'revocada', actualizada_en = ?
+		  WHERE postulacion_id = ? AND estado IN ('pendiente_envio','enviada','abierta')`, momento, propia)
+}
+
+// etapaOmitida marca la aparición que no se validó porque la cédula ya estaba registrada.
+const etapaOmitida = "omitido_previa"
+
 // estadoPostulacion resume dónde quedó el candidato.
 func estadoPostulacion(c *modelos.Candidato) (etapa, dictamen string, pendiente bool) {
 	ev := c.EvaluacionIdoneidad
 	switch {
+	case c.Omision != nil:
+		return etapaOmitida, "pendiente", false
+	case c.TipoErrorProceso == modelos.TipoErrorDatosRevision && c.EstadoProceso == "":
+		return modelos.EstadoIdentidadEnRevision, "pendiente", true
 	case modelos.EnPausa(c.EstadoProceso):
 		// En pausa por un dato que falta: no es un rechazo ni un error, sigue pendiente.
 		return c.EstadoProceso, "pendiente", true
@@ -113,15 +149,8 @@ func tipoMotivo(motivo string, ev *modelos.EvaluacionIdoneidad) string {
 // persona y persona todavía no tiene postulación en la vacante. La persona anterior se borra si
 // queda sin postulaciones.
 func (a *Almacen) vincularFichaConPersona(ctx context.Context, tx *sql.Tx, ofertaID []byte, urlDetalle string, persona []byte) error {
-	var postulacion, personaVieja []byte
-	err := tx.QueryRowContext(ctx,
-		`SELECT po.id, po.persona_id FROM postulaciones po JOIN perfiles pf ON pf.postulacion_id = po.id
-		  WHERE po.oferta_id = ? AND pf.url_detalle = ? AND po.persona_id <> ? LIMIT 1`,
-		ofertaID, urlDetalle, persona).Scan(&postulacion, &personaVieja)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
+	postulacion, personaVieja, ok, err := resolverPostulacionPorFichaTx(ctx, tx, ofertaID, urlDetalle)
+	if err != nil || !ok || string(personaVieja) == string(persona) {
 		return err
 	}
 	var yaTiene int
@@ -207,10 +236,23 @@ func (a *Almacen) guardar(ctx context.Context, oferta modelos.OfertaLaboral, c *
 		semillero = sql.NullString{String: jsonLista(ev.Semillero), Valid: true}
 	}
 
-	creada := false
-	var postulacionFinal []byte
+	var omision sql.NullString
+	if c.Omision != nil {
+		b, err := json.Marshal(c.Omision)
+		if err != nil {
+			return false, err
+		}
+		omision = sql.NullString{String: string(b), Valid: true}
+	}
+
+	creada, intacta := false, false
+	var postulacionFinal, personaFinal []byte
+	var tipoErrFinal string
+	var reintentosFinal int
+	var proximoFinal *time.Time
+	origenOferta := origenDeOferta(ClaveOferta(oferta.ID, a.slug(oferta.Titulo)))
 	err = a.enTx(ctx, func(tx *sql.Tx) error {
-		creada = false
+		creada, intacta = false, false
 
 		// 1. Persona (única por cédula) y postulación (única por persona y vacante).
 		if err := exec(ctx, tx,
@@ -223,6 +265,7 @@ func (a *Almacen) guardar(ctx context.Context, oferta modelos.OfertaLaboral, c *
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM personas WHERE cedula_hmac = ?`, hmacPersona).Scan(&persona); err != nil {
 			return err
 		}
+		personaFinal = persona
 
 		// Si esta misma ficha ya estaba guardada bajo otra persona (la provisional de cuando no se
 		// conocía la cédula) esa postulación pasa a la persona con cédula, en vez de duplicarla.
@@ -233,14 +276,46 @@ func (a *Almacen) guardar(ctx context.Context, oferta modelos.OfertaLaboral, c *
 		}
 
 		postulacion := postulacionID
-		err := tx.QueryRowContext(ctx, `SELECT id FROM postulaciones WHERE persona_id = ? AND oferta_id = ?`,
-			persona, ofertaID).Scan(&postulacion)
+		var reintentosActuales int
+		err := tx.QueryRowContext(ctx, `SELECT id, reintentos_tecnicos FROM postulaciones WHERE persona_id = ? AND oferta_id = ?`,
+			persona, ofertaID).Scan(&postulacion, &reintentosActuales)
+		if err == nil && (c.Omision != nil || dictamen == "pendiente") {
+			var guardado string
+			if err := tx.QueryRowContext(ctx, `SELECT dictamen FROM postulaciones WHERE id = ?`, postulacion).Scan(&guardado); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			cerrado := guardado == "apto" || guardado == "no_apto"
+			// Ni una omisión ni un resultado a medias pisan un dictamen; tampoco se omite a la propia
+			// postulación de referencia.
+			if c.Omision == nil && cerrado {
+				intacta = true
+				return historialTx(ctx, tx, postulacion, "dictamen.conservado", map[string]any{"motivo": c.ErrorProceso})
+			}
+			if c.Omision != nil && (cerrado || c.Omision.PostulacionID == idTexto(postulacion)) {
+				intacta = true
+				if err := a.anotarOmisionTx(ctx, tx, postulacion, ofertaID, c.URLDetalle, origenOferta, omision, momento); err != nil {
+					return err
+				}
+				return historialTx(ctx, tx, postulacion, "cedula.omitida", map[string]any{"motivo": c.Omision.Motivo})
+			}
+		}
+		tipoErr, reintentos, proximo := calcularEstadoReintento(c, reintentosActuales, momento)
+		tipoErrFinal = tipoErr.String
+		reintentosFinal = reintentos
+		if proximo.Valid {
+			t := proximo.Time
+			proximoFinal = &t
+		} else {
+			proximoFinal = nil
+		}
 		switch {
 		case err == nil:
 			if err := exec(ctx, tx,
 				`UPDATE postulaciones SET etapa_actual = ?, dictamen = ?, clasificacion = ?, activa = 1, verificacion_pendiente = ?,
-				   error_proceso = ?, actualizado_en = ? WHERE id = ?`,
-				etapa, dictamen, clasificacion, pendiente, texto(c.ErrorProceso, 255), momento, postulacion); err != nil {
+				   error_proceso = ?, tipo_error_proceso = ?, reintentos_tecnicos = ?, proximo_reintento_en = ?,
+				   omision = ?, ausencias_consecutivas = 0, actualizado_en = ? WHERE id = ?`,
+				etapa, dictamen, clasificacion, pendiente, texto(c.ErrorProceso, 255),
+				tipoErr, reintentos, proximo, omision, momento, postulacion); err != nil {
 				return err
 			}
 			if mejorarLegado {
@@ -252,9 +327,11 @@ func (a *Almacen) guardar(ctx context.Context, oferta modelos.OfertaLaboral, c *
 			creada = true
 			if err := exec(ctx, tx,
 				`INSERT INTO postulaciones (id, persona_id, oferta_id, trabajo_id, etapa_actual, dictamen, clasificacion, activa,
-				   verificacion_pendiente, error_proceso, creado_en, actualizado_en)
-				 VALUES (?,?,?,NULL,?,?,?,1,?,?,?,?)`,
-				postulacion, persona, ofertaID, etapa, dictamen, clasificacion, pendiente, texto(c.ErrorProceso, 255), momento, momento); err != nil {
+				   verificacion_pendiente, error_proceso, tipo_error_proceso, reintentos_tecnicos, proximo_reintento_en,
+				   omision, ausencias_consecutivas, creado_en, actualizado_en)
+				 VALUES (?,?,?,NULL,?,?,?,1,?,?,?,?,?,?,0,?,?)`,
+				postulacion, persona, ofertaID, etapa, dictamen, clasificacion, pendiente,
+				texto(c.ErrorProceso, 255), tipoErr, reintentos, proximo, omision, momento, momento); err != nil {
 				return err
 			}
 		default:
@@ -278,33 +355,26 @@ func (a *Almacen) guardar(ctx context.Context, oferta modelos.OfertaLaboral, c *
 			}
 		}
 
-		// 2. Perfil (edad: NULL si no se conoce; no pisa la ya guardada). genero_inferido es el género que el sistema usó; el declarado y su origen no
-		// llegan hasta aquí (el candidato solo trae el resultado final).
+		// 2. Perfil: conserva url_detalle principal si ya existía; las variantes quedan en postulacion_fichas.
 		if err := exec(ctx, tx,
 			`INSERT INTO perfiles (postulacion_id, indice, nombre, slug_persona, genero_inferido, edad, url_detalle, url_cv, url_foto, leido_en)
 			 VALUES (?,?,?,?,?,?,?,?,?,?)
 			 ON DUPLICATE KEY UPDATE indice = VALUES(indice), nombre = VALUES(nombre), slug_persona = VALUES(slug_persona),
-			   genero_inferido = VALUES(genero_inferido), edad = COALESCE(VALUES(edad), edad), url_detalle = VALUES(url_detalle),
+			   genero_inferido = VALUES(genero_inferido), edad = COALESCE(VALUES(edad), edad),
+			   url_detalle = COALESCE(NULLIF(url_detalle, ''), VALUES(url_detalle)),
 			   url_cv = VALUES(url_cv), url_foto = VALUES(url_foto), leido_en = VALUES(leido_en)`,
 			postulacion, c.Indice, texto(c.Nombre, 200), texto(a.slugPersona(c.Nombre), 200), texto(c.Genero, 30),
 			edadParaGuardar(c.Edad), texto(c.URLDetalle, 500), texto(c.URLDescargaCV, 500), texto(c.URLFoto, 500), momento); err != nil {
 			return err
 		}
-
-		// 3. Archivos: se reemplaza el conjunto por el actual (las capturas se sobrescriben en cada análisis).
-		if err := exec(ctx, tx, `DELETE FROM archivos WHERE postulacion_id = ?`, postulacion); err != nil {
+		if err := a.registrarFichaTx(ctx, tx, postulacion, ofertaID, c.URLDetalle, origenOferta, momento, true); err != nil {
 			return err
 		}
-		var textoID []byte
-		for _, f := range archivos {
-			if err := exec(ctx, tx,
-				`INSERT INTO archivos (id, postulacion_id, tipo, fuente_codigo, etapa, ruta, sha256, bytes, creado_en) VALUES (?,?,?,?,?,?,?,?,?)`,
-				f.id, postulacion, f.tipo, f.fuente, f.etapa, f.ruta, f.sha256, f.bytes, momento); err != nil {
-				return err
-			}
-			if f.tipo == "texto_perfil" {
-				textoID = f.id
-			}
+
+		// 3. Archivos: UPSERT por rol lógico para preservar capturas previas en BD cuando no haya nuevas en disco.
+		textoID, err := sincronizarArchivosTx(ctx, tx, postulacion, archivos, momento)
+		if err != nil {
+			return err
 		}
 		if textoID != nil {
 			if err := exec(ctx, tx, `UPDATE perfiles SET texto_perfil_archivo_id = ? WHERE postulacion_id = ?`, textoID, postulacion); err != nil {
@@ -312,13 +382,19 @@ func (a *Almacen) guardar(ctx context.Context, oferta modelos.OfertaLaboral, c *
 			}
 		}
 
-		// 4. Validaciones: se agregan al historial (cada consulta es una fila nueva).
+		// 4. Validaciones: se agregan al historial (incluyendo origen_reuso_id cuando vino de otra vacante).
 		for i, v := range vals {
+			var origenReuso []byte
+			if idOrig := c.OrigenReusoValidaciones[v.fuente]; idOrig != "" {
+				if b, errParse := idBytes(idOrig); errParse == nil {
+					origenReuso = b
+				}
+			}
 			if err := exec(ctx, tx,
-				`INSERT INTO validaciones (id, postulacion_id, fuente_codigo, trabajo_id, resultado, codigo_estado, detalle,
+				`INSERT INTO validaciones (id, postulacion_id, fuente_codigo, trabajo_id, origen_reuso_id, resultado, codigo_estado, detalle,
 				   datos, intentos, duracion_ms, consultado_en)
-				 VALUES (?,?,?,NULL,?,?,?,?,1,NULL,?)`,
-				validacionIDs[i], postulacion, v.fuente, v.resultado, texto(v.codigo, 60), texto(v.detalle, 16000),
+				 VALUES (?,?,?,NULL,?,?,?,?,?,1,NULL,?)`,
+				validacionIDs[i], postulacion, v.fuente, origenReuso, v.resultado, texto(v.codigo, 60), texto(v.detalle, 16000),
 				sql.NullString{String: v.datos, Valid: v.datos != ""}, momento); err != nil {
 				return err
 			}
@@ -326,6 +402,13 @@ func (a *Almacen) guardar(ctx context.Context, oferta modelos.OfertaLaboral, c *
 				continue
 			}
 			if err := v.insertar(ctx, tx, validacionIDs[i]); err != nil {
+				return err
+			}
+		}
+
+		// Quien queda omitido no conserva como vigente la evaluación a medias que tuviera.
+		if c.Omision != nil {
+			if err := exec(ctx, tx, `UPDATE evaluaciones_idoneidad SET vigente = 0 WHERE postulacion_id = ? AND vigente = 1`, postulacion); err != nil {
 				return err
 			}
 		}
@@ -368,6 +451,20 @@ func (a *Almacen) guardar(ctx context.Context, oferta modelos.OfertaLaboral, c *
 	if err != nil {
 		return false, err
 	}
+	if intacta {
+		// c se queda sin postulacion_id: no debe suplantar a la original en las pantallas.
+		return false, nil
+	}
+	a.subirArchivos(ctx, cedula, postulacionFinal, archivos)
 	c.PostulacionID = idTexto(postulacionFinal)
+	c.PersonaID = idTexto(personaFinal)
+	c.OfertaID = ClaveOferta(oferta.ID, a.slug(oferta.Titulo))
+	c.OfertaTitulo = oferta.Titulo
+	c.Origen = origenOferta
+	c.IdentidadEstable = "post:" + c.PostulacionID
+	c.SlugUnico = construirSlugUnico(c.PostulacionID, a.slugPersona(c.Nombre))
+	c.TipoErrorProceso = tipoErrFinal
+	c.ReintentosTecnicos = reintentosFinal
+	c.ProximoReintentoEn = proximoFinal
 	return creada || mejorarLegado, nil
 }

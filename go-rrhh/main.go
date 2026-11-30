@@ -45,12 +45,14 @@ func main() {
 
 	// Base de datos
 	importarJSON := flag.Bool("importar-json", false, "Importa a la base de datos los candidatos ya guardados en descargas/ (requiere RRHH_MYSQL_* en el .env)")
+	cargarDivipolaFlag := flag.Bool("cargar-divipola", false, "Carga o actualiza departamentos y municipios (DIVIPOLA, datos.gov.co) para el formulario de selección; requiere RRHH_MYSQL_*")
 
 	// Usuarios de la plataforma: la contraseña se lee de RRHH_NUEVA_CLAVE para que no quede en el historial del shell
 	crearUsuario := flag.Bool("crear-usuario", false, "Crea (o actualiza) un usuario con acceso a la plataforma; requiere -usuario-correo, -usuario-nombre y la variable RRHH_NUEVA_CLAVE")
 	usuarioCorreo := flag.String("usuario-correo", "", "Con -crear-usuario: correo del usuario")
 	usuarioNombre := flag.String("usuario-nombre", "", "Con -crear-usuario: nombre completo")
 	usuarioCargo := flag.String("usuario-cargo", "", "Con -crear-usuario: cargo")
+	usuarioRol := flag.String("usuario-rol", "rrhh", "Con -crear-usuario: rol (rrhh = ve todo; pesv = solo pruebas PESV; fisioterapeuta = solo su evaluación; sies24 = solo el estudio de seguridad; sst = solo la validación SST)")
 
 	// Consultas directas individuales
 	cedulaProcuraduria := flag.String("validar-cedula", "", "Consulta directamente antecedentes de una cédula en Procuraduría")
@@ -80,7 +82,7 @@ func main() {
 		}
 		alm := abrirAlmacen(ctx, cfg)
 		defer alm.Cerrar()
-		if err := alm.CrearUsuario(ctx, *usuarioCorreo, *usuarioNombre, *usuarioCargo, os.Getenv("RRHH_NUEVA_CLAVE")); err != nil {
+		if err := alm.CrearUsuario(ctx, *usuarioCorreo, *usuarioNombre, *usuarioCargo, *usuarioRol, os.Getenv("RRHH_NUEVA_CLAVE")); err != nil {
 			fmt.Printf("[X] No se pudo crear el usuario: %v\n", err)
 			os.Exit(1)
 		}
@@ -89,6 +91,18 @@ func main() {
 	}
 
 	// 0.0. Importación de los JSON existentes a la base de datos
+	if *cargarDivipolaFlag {
+		if !cfg.MySQLActivo() {
+			fmt.Println("[X] La base de datos no está configurada: complete RRHH_MYSQL_* y las claves en el .env")
+			os.Exit(1)
+		}
+		if err := cargarDivipola(ctx, cfg); err != nil {
+			fmt.Println("[X]", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if *importarJSON {
 		if !cfg.MySQLActivo() {
 			fmt.Println("[X] La base de datos no está configurada: complete RRHH_MYSQL_* y las claves en el .env")
@@ -171,6 +185,11 @@ func main() {
 	if cfg.MySQLActivo() {
 		alm = abrirAlmacen(ctx, cfg)
 		defer alm.Cerrar()
+	}
+
+	if cfg.ComputrabajoDesactivado {
+		fmt.Println("[!] Computrabajo desactivado (RRHH_COMPUTRABAJO_ACTIVO). Para las hojas de vida del correo use el servidor con -web.")
+		return
 	}
 
 	// Una cuenta de Computrabajo a la vez: cada una termina (y cierra su Chrome) antes de empezar la siguiente.

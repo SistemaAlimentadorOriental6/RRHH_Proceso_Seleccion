@@ -118,41 +118,52 @@ func TestFalloDeLaBaseNoDetieneElAnalisis(t *testing.T) {
 	if ultimo := eventos[len(eventos)-1].tipo; ultimo != "job.completado" {
 		t.Fatalf("el análisis debe terminar aunque la base falle; último evento = %s", ultimo)
 	}
-	avisos, completos := 0, 0
+	avisosEtapa, erroresGuardado, completos := 0, 0, 0
 	for _, ev := range eventos {
 		switch ev.tipo {
 		case "candidato.completo":
 			completos++
+		case "candidato.error_guardado":
+			erroresGuardado++
 		case "candidato.etapa":
 			var cuerpo struct{ Etapa, Estado string }
 			_ = json.Unmarshal([]byte(ev.datos), &cuerpo)
 			if cuerpo.Etapa == "guardado" && cuerpo.Estado == "error" {
-				avisos++
+				avisosEtapa++
 			}
 		}
 	}
-	if completos != 3 {
-		t.Errorf("candidatos completos = %d; quería 3", completos)
+	if completos != 0 {
+		t.Errorf("candidatos completos = %d; quería 0 cuando falla el guardado en base", completos)
 	}
-	if avisos != 3 {
-		t.Errorf("avisos de error al guardar = %d; quería 3 (uno por candidato)", avisos)
+	if erroresGuardado != 3 {
+		t.Errorf("eventos candidato.error_guardado = %d; quería 3 (uno por candidato)", erroresGuardado)
+	}
+	if avisosEtapa != 3 {
+		t.Errorf("avisos de error al guardar = %d; quería 3 (uno por candidato)", avisosEtapa)
 	}
 }
 
-// El resultado sale antes de guardar (la pantalla no espera a la base) y el id de la postulación llega
-// después, en candidato.guardado.
+// La base de datos persiste primero y candidato.completo ya incluye postulacion_id e identidad_estable.
 func TestResultadoSaleAntesDeGuardar(t *testing.T) {
 	eventos := analizarConPersistencia(t, &persistenciaFalsa{})
 	completoEn, guardadoEn := map[string]int{}, map[string]int{}
 	for i, ev := range eventos {
 		var cuerpo struct {
-			Nombre        string `json:"nombre"`
-			PostulacionID string `json:"postulacion_id"`
+			Nombre           string `json:"nombre"`
+			PostulacionID    string `json:"postulacion_id"`
+			IdentidadEstable string `json:"identidad_estable"`
 		}
 		_ = json.Unmarshal([]byte(ev.datos), &cuerpo)
 		switch ev.tipo {
 		case "candidato.completo":
 			completoEn[cuerpo.Nombre] = i
+			if cuerpo.PostulacionID != "post-"+cuerpo.Nombre {
+				t.Errorf("candidato.completo de %s sin postulacion_id esperado: %q", cuerpo.Nombre, cuerpo.PostulacionID)
+			}
+			if cuerpo.IdentidadEstable != "post:post-"+cuerpo.Nombre {
+				t.Errorf("candidato.completo de %s sin identidad_estable esperada: %q", cuerpo.Nombre, cuerpo.IdentidadEstable)
+			}
 		case "candidato.guardado":
 			guardadoEn[cuerpo.Nombre] = i
 			if cuerpo.PostulacionID != "post-"+cuerpo.Nombre {
@@ -164,8 +175,14 @@ func TestResultadoSaleAntesDeGuardar(t *testing.T) {
 		t.Fatalf("avisos de guardado: %v", guardadoEn)
 	}
 	for nombre, g := range guardadoEn {
-		if c, ok := completoEn[nombre]; !ok || c > g {
-			t.Errorf("%s: el resultado (%d) debe salir antes del guardado (%d)", nombre, c, g)
+		if c, ok := completoEn[nombre]; !ok || g > c {
+			t.Errorf("%s: el guardado (%d) debe ocurrir antes de candidato.completo (%d)", nombre, g, c)
 		}
 	}
 }
+
+func (p *persistenciaFalsa) ReservarCedula(context.Context, modelos.OfertaLaboral, *modelos.Candidato) (*modelos.Omision, error) {
+	return nil, nil
+}
+
+func (p *persistenciaFalsa) LiberarCedula(context.Context, modelos.OfertaLaboral, *modelos.Candidato) error { return nil }

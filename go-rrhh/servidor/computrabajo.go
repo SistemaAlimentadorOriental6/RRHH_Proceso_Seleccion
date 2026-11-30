@@ -12,13 +12,16 @@ import (
 	"time"
 
 	"go-rrhh/agentes"
+	"go-rrhh/almacen"
 	"go-rrhh/modelos"
+	"go-rrhh/orquestador"
 )
 
 const (
 	timeoutVacantesComputrabajo = 6 * time.Minute
-	// conteosSimultaneos es cuántas vacantes se cuentan a la vez (una pestaña de Chrome cada una).
-	conteosSimultaneos = 4
+	// conteosSimultaneos es cuántas vacantes se cuentan a la vez (una pestaña de Chrome cada una):
+	// una sola, para no parecer un robot.
+	conteosSimultaneos = 1
 )
 
 // FuenteOfertas es lo que el servidor necesita de Computrabajo; el agente real la implementa
@@ -66,6 +69,9 @@ type ResumenAnalizados struct {
 // Chrome ni el login cada vez; los datos de las vacantes se piden en vivo en cada llamada.
 // Solo hay un navegador abierto a la vez: pedir otra cuenta cierra el de la anterior (sesión por sesión).
 func (c *ControladorRRHH) fuenteComputrabajo(cuenta int) FuenteOfertas {
+	if c.cfg.ComputrabajoDesactivado {
+		return nil // respaldo: nunca se abre el navegador del portal
+	}
 	if c.ofertasCT != nil && c.cuentaCT != cuenta {
 		c.descartarFuenteComputrabajo()
 	}
@@ -87,32 +93,50 @@ func (c *ControladorRRHH) descartarFuenteComputrabajo() {
 // ofertaConConteo es una oferta de Computrabajo con su número de inscritos.
 type ofertaConConteo struct {
 	modelos.OfertaLaboral
-	Total    *int
-	ErrorMsg string
+	Total        *int
+	ErrorMsg     string
+	Incompleto   bool
+	EstadoConteo string
 }
 
 // consultarVacantesComputrabajo lee las vacantes activas de todas las cuentas de Computrabajo, una
 // cuenta a la vez, y cuenta los inscritos de cada una (si contar es verdadero). Si una cuenta falla
 // pero otra respondió, se devuelve lo que hay; solo es error si ninguna respondió.
 func (c *ControladorRRHH) consultarVacantesComputrabajo(ctx context.Context, contar bool) ([]ofertaConConteo, error) {
+	return c.consultarVacantesConAviso(ctx, contar, nil)
+}
+
+func (c *ControladorRRHH) consultarVacantesConAviso(ctx context.Context, contar bool, alContar func(id string, total *int, estado, errMsg string)) ([]ofertaConConteo, error) {
 	// Un solo navegador con el perfil de Computrabajo: las consultas se serializan.
 	select {
-	case c.semCT <- struct{}{}:
-		defer func() { <-c.semCT }()
+	case c.semComputrabajo <- struct{}{}:
+		defer func() { <-c.semComputrabajo }()
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	return c.consultarVacantesConNavegador(ctx, contar)
+	return c.consultarVacantesConNavegadorAviso(ctx, contar, alContar)
 }
 
-// consultarVacantesConNavegador es consultarVacantesComputrabajo con semCT ya tomado.
-func (c *ControladorRRHH) consultarVacantesConNavegador(ctx context.Context, contar bool) ([]ofertaConConteo, error) {
+func (c *ControladorRRHH) consultarVacantesConNavegadorAviso(ctx context.Context, contar bool, alContar func(id string, total *int, estado, errMsg string)) ([]ofertaConConteo, error) {
+	if c.cfg.ComputrabajoDesactivado {
+		// Solo el correo. No marca ausentes (el catálogo histórico queda intacto) ni toca la lista guardada.
+		soloCorreo := c.conCorreoActual(nil)
+		if c.servicioSincronizacion != nil && c.sincDB != nil {
+			if err := c.servicioSincronizacion.PersistirOfertas(context.WithoutCancel(c.base), soloCorreo, false); err != nil {
+				log.Printf("[!] No se pudo persistir el catálogo en MySQL: %v", err)
+			}
+		}
+		return soloCorreo, nil
+	}
+	if err := c.permitirComputrabajo(); err != nil {
+		return nil, err
+	}
 	var todas []ofertaConConteo
 	vistas := map[string]bool{}
 	var errUltimo error
 	respondieron := 0
 	for cuenta := 0; cuenta < max(c.numCuentas, 1); cuenta++ {
-		resultado, err := c.consultarCuenta(ctx, cuenta, contar, vistas)
+		resultado, err := c.consultarCuentaAviso(ctx, cuenta, contar, vistas, alContar)
 		if ctx.Err() != nil {
 			c.descartarFuenteComputrabajo()
 			return nil, ctx.Err()
@@ -131,6 +155,11 @@ func (c *ControladorRRHH) consultarVacantesConNavegador(ctx context.Context, con
 	// Las hojas de vida del correo son una vacante más; el número sale de un archivo local, sin red.
 	if v := c.vacanteCorreo(); v != nil {
 		todas = append(todas, *v)
+	}
+	if c.servicioSincronizacion != nil && c.sincDB != nil {
+		if err := c.servicioSincronizacion.PersistirOfertas(context.WithoutCancel(c.base), todas, true); err != nil {
+			log.Printf("[!] No se pudo persistir el catálogo en MySQL: %v", err)
+		}
 	}
 	// Siempre debe haber una lista guardada: mientras un análisis usa el navegador de Computrabajo, la
 	// pantalla se sirve de ella. Una lista sin conteos no pisa a otra que sí los tiene.
@@ -169,6 +198,14 @@ func tieneConteos(lista []ofertaConConteo) bool {
 // por cuentas anteriores: cuentas de una misma empresa pueden ver la misma oferta, y esa se omite
 // (antes de contarla) porque el id debe ser único: el frontend lo usa como clave.
 func (c *ControladorRRHH) consultarCuenta(ctx context.Context, cuenta int, contar bool, vistas map[string]bool) ([]ofertaConConteo, error) {
+	return c.consultarCuentaAviso(ctx, cuenta, contar, vistas, nil)
+}
+
+func (c *ControladorRRHH) consultarCuentaAviso(ctx context.Context, cuenta int, contar bool, vistas map[string]bool, alContar func(id string, total *int, estado, errMsg string)) ([]ofertaConConteo, error) {
+	if err := c.entrarCuenta(ctx, cuenta); err != nil {
+		return nil, err
+	}
+	defer c.marcarUsoCuenta(cuenta) // la sincronización pasa a la otra cuenta sin soltar el navegador
 	fuente := c.fuenteComputrabajo(cuenta)
 	ofertas, err := fuente.ObtenerOfertasActivas(ctx)
 	if errors.Is(err, agentes.ErrSesionExpirada) {
@@ -177,9 +214,17 @@ func (c *ControladorRRHH) consultarCuenta(ctx context.Context, cuenta int, conta
 		}
 	}
 	if err != nil {
-		// Chrome pudo quedar en mal estado: la próxima petición arranca uno nuevo.
-		c.descartarFuenteComputrabajo()
+		// Chrome pudo quedar en mal estado: la próxima petición arranca uno nuevo. Ante un bloqueo del
+		// portal no: el cortacircuitos ya detuvo la corrida y el navegador se cierra al terminarla.
+		if bloqueoPortalEn(err, "") == nil {
+			c.descartarFuenteComputrabajo()
+		}
 		return nil, err
+	}
+	// Los inscritos que /Company/Offers ya muestra evitan abrir el listado de cada vacante.
+	var resumen map[string]int
+	if r, ok := fuente.(interface{ ConteosResumenOfertas() map[string]int }); ok {
+		resumen = r.ConteosResumenOfertas()
 	}
 
 	resultado := make([]ofertaConConteo, 0, len(ofertas))
@@ -194,7 +239,11 @@ func (c *ControladorRRHH) consultarCuenta(ctx context.Context, cuenta int, conta
 		}
 		vistas[clave] = true
 		o.Cuenta = cuenta
-		resultado = append(resultado, ofertaConConteo{OfertaLaboral: o})
+		occ := ofertaConConteo{OfertaLaboral: o}
+		if n, ok := resumen[o.ID]; ok {
+			occ.Total, occ.EstadoConteo = &n, "ok"
+		}
+		resultado = append(resultado, occ)
 	}
 
 	if contar {
@@ -205,6 +254,9 @@ func (c *ControladorRRHH) consultarCuenta(ctx context.Context, cuenta int, conta
 		cupos := make(chan struct{}, conteosSimultaneos)
 		var wg sync.WaitGroup
 		for i := range resultado {
+			if resultado[i].Total != nil {
+				continue // ya viene del resumen: no se cuenta otra vez
+			}
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
@@ -217,13 +269,31 @@ func (c *ControladorRRHH) consultarCuenta(ctx context.Context, cuenta int, conta
 
 				inicioVacante := time.Now()
 				total, errConteo := fuente.ContarCandidatosOferta(ctx, resultado[i].URLCandidatos)
+				if errors.Is(errConteo, agentes.ErrListadoIncompleto) {
+					log.Printf("[!] Conteo incompleto de %q: %v", resultado[i].Titulo, errConteo)
+					resultado[i].Incompleto = true
+					resultado[i].EstadoConteo = "incompleto"
+					resultado[i].ErrorMsg = "el conteo de inscritos quedó incompleto"
+					if alContar != nil {
+						alContar(resultado[i].ID, nil, "incompleto", resultado[i].ErrorMsg)
+					}
+					return
+				}
 				if errConteo != nil {
 					log.Printf("[!] No se pudo contar los inscritos de %q: %v", resultado[i].Titulo, errConteo)
+					resultado[i].EstadoConteo = "error"
 					resultado[i].ErrorMsg = "no se pudo contar los inscritos de esta vacante"
+					if alContar != nil {
+						alContar(resultado[i].ID, nil, "error", resultado[i].ErrorMsg)
+					}
 					return
 				}
 				resultado[i].Total = &total
+				resultado[i].EstadoConteo = "ok"
 				c.anotarConteo(resultado[i].ID, total)
+				if alContar != nil {
+					alContar(resultado[i].ID, &total, "ok", "")
+				}
 				log.Printf("[conteo] %q: %d inscritos en %s", resultado[i].Titulo, total, time.Since(inicioVacante).Round(time.Millisecond))
 			}()
 		}
@@ -249,64 +319,39 @@ func (c *ControladorRRHH) estaExcluida(titulo string) bool {
 // ManejarVacantesComputrabajo lista, en vivo, las vacantes activas en Computrabajo y marca cuáles
 // ya fueron procesadas localmente.
 func (c *ControladorRRHH) ManejarVacantesComputrabajo(w http.ResponseWriter, r *http.Request) {
-	if !c.cfg.ValidarCredenciales() {
+	if !c.cfg.ComputrabajoDesactivado && !c.cfg.ValidarCredenciales() {
 		ResponderJSON(w, http.StatusServiceUnavailable, map[string]string{
 			"error": "Credenciales de Computrabajo no configuradas (COMPUTRABAJO_USUARIO y COMPUTRABAJO_CONTRASENA en .env)",
 		})
 		return
 	}
 
-	// La pantalla nunca espera al navegador de Computrabajo si ya hay una lista guardada: se responde con
-	// ella (aunque sea vieja) y, si hace falta, se actualiza en segundo plano; al terminar se avisa por
-	// /api/cambios (evento "vacantes") y la pantalla la vuelve a pedir. ?contar=0 no pide conteos.
-	q := r.URL.Query()
-	contar := q.Get("contar") != "0"
+	// Computrabajo solo se lee en las ventanas programadas: aquí se sirve lo guardado (lista en memoria o
+	// en disco y, si no hay, MySQL). Nunca se abre Chrome desde esta petición.
 	var ofertas []ofertaConConteo
 	cache, en := c.ofertasEnCache()
-	job := c.jobEnCursoActual()
 	switch {
+	case c.cfg.ComputrabajoDesactivado:
+		ofertas = c.conCorreoActual(nil)
+		w.Header().Set("X-Vacantes-Fuente", "solo-correo")
 	case len(cache) > 0:
 		ofertas = c.conCorreoActual(cache)
-		fuente := "cache-reciente"
-		if job != nil {
-			fuente = "cache-analisis-en-curso" // el navegador está ocupado: se actualiza al terminar
-		} else if c.refrescandoCT.Load() ||
-			((time.Since(en) >= vigenciaListaFresca || (contar && !tieneConteos(cache)) || q.Get("refrescar") == "1") && c.refrescarVacantes()) {
-			fuente = "cache-actualizando"
-		}
-		w.Header().Set("X-Vacantes-Fuente", fuente)
+		w.Header().Set("X-Vacantes-Fuente", "cache-programada")
 		w.Header().Set("X-Vacantes-Edad", strconv.Itoa(int(time.Since(en).Seconds())))
-	case job != nil:
-		// Aún no se pudo leer la lista (el análisis arrancó antes): se muestra lo que ya se sabe, la
-		// vacante en análisis y la del correo, en vez de dejar la pantalla sin nada.
-		if job.OfertaID != agentes.IDOfertaCorreo {
-			cache = []ofertaConConteo{{OfertaLaboral: modelos.OfertaLaboral{ID: job.OfertaID, Titulo: job.Titulo}}}
-		}
-		w.Header().Set("X-Vacantes-Fuente", "parcial-analisis-en-curso")
-		ofertas = c.conCorreoActual(cache)
-	default:
-		// Nunca se leyó la lista (primer arranque): se lee en vivo, pero sin conteos, que son lo lento
-		// (un listado por vacante); los conteos llegan después por el refresco en segundo plano.
-		plazo := plazoResolverOferta * time.Duration(max(c.numCuentas, 1))
-		ctx, cancel := context.WithTimeout(r.Context(), plazo)
-		defer cancel()
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(plazo + 10*time.Second))
-		var err error
-		ofertas, err = c.consultarVacantesComputrabajo(ctx, false)
+	case c.catalogoDB != nil:
+		catalogo, err := c.catalogoDB.CatalogoVacantes(r.Context(), true, "todos")
 		if err != nil {
-			log.Printf("[!] Error consultando vacantes en Computrabajo: %v", err)
-			codigo, mensaje := traducirErrorComputrabajo(err)
-			if codigo == 0 {
-				return // el cliente cerró la conexión
-			}
-			ResponderJSON(w, codigo, map[string]string{"error": mensaje})
+			log.Printf("[!] Error leyendo el catálogo de vacantes en MySQL: %v", err)
+			ResponderJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "No fue posible consultar las vacantes en la base de datos"})
 			return
 		}
-		fuente := "en-vivo"
-		if contar && c.refrescarVacantes() {
-			fuente = "en-vivo-actualizando"
-		}
-		w.Header().Set("X-Vacantes-Fuente", fuente)
+		w.Header().Set("X-Vacantes-Fuente", "cache-programada")
+		ResponderJSON(w, http.StatusOK, vacantesV1DesdeCatalogo(catalogo, c.estaExcluida))
+		return
+	default:
+		// Aún no corrió ninguna ventana: solo el correo, sin tocar el portal.
+		ofertas = c.conCorreoActual(nil)
+		w.Header().Set("X-Vacantes-Fuente", "cache-programada")
 	}
 
 	// Cruce con lo procesado: por el id de Computrabajo (con la base), luego por id de carpeta (el título
@@ -315,16 +360,24 @@ func (c *ControladorRRHH) ManejarVacantesComputrabajo(w http.ResponseWriter, r *
 	locales := map[string]ResumenOferta{}
 	porID := map[string]ResumenOferta{}
 	porClave := map[string]ResumenOferta{}
-	if lista, err := c.repositorio.ListarOfertas(); err == nil {
-		for _, o := range lista {
-			if o.IDComputrabajo != "" && !strings.HasPrefix(o.IDComputrabajo, "carpeta:") {
-				porClave[o.IDComputrabajo] = o
-				continue
-			}
-			porID[o.ID] = o // importada de los JSON (o sin base): solo se conoce por el título
-			if previa, ok := locales[o.Slug]; !ok || o.ActualizadoEn.After(previa.ActualizadoEn) {
-				locales[o.Slug] = o
-			}
+	listaLocales, err := c.repositorio.ListarOfertas()
+	if err != nil {
+		log.Printf("[!] Error leyendo vacantes guardadas: %v", err)
+		if c.catalogoDB != nil {
+			ResponderJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Error leyendo las vacantes en la base de datos"})
+			return
+		}
+		responderError(w, err)
+		return
+	}
+	for _, o := range listaLocales {
+		if o.IDComputrabajo != "" && !strings.HasPrefix(o.IDComputrabajo, "carpeta:") {
+			porClave[o.IDComputrabajo] = o
+			continue
+		}
+		porID[o.ID] = o // importada de los JSON (o sin base): solo se conoce por el título
+		if previa, ok := locales[o.Slug]; !ok || o.ActualizadoEn.After(previa.ActualizadoEn) {
+			locales[o.Slug] = o
 		}
 	}
 
@@ -344,6 +397,9 @@ func (c *ControladorRRHH) ManejarVacantesComputrabajo(w http.ResponseWriter, r *
 			v.Origen = "correo"
 		}
 		local, ok := porClave[o.ID]
+		if !ok {
+			local, ok = porClave[almacen.ClaveOferta(o.ID, v.Slug)]
+		}
 		if !ok {
 			if local, ok = porID[agentes.LimpiarNombre(o.Titulo)]; !ok {
 				local, ok = locales[v.Slug]
@@ -397,60 +453,217 @@ func (c *ControladorRRHH) anotarConteo(id string, total int) {
 	}
 }
 
-// refrescarVacantes vuelve a leer (con conteos) las vacantes en segundo plano, una sola vez a la vez.
-// Devuelve false si no se lanzó: ya hay un refresco en curso o un análisis ocupa el navegador. El
-// resultado llega a la pantalla por /api/cambios (guardarOfertasEnCache avisa "vacantes").
-func (c *ControladorRRHH) refrescarVacantes() bool {
-	if c.base.Err() != nil || c.jobEnCursoActual() != nil || !c.refrescandoCT.CompareAndSwap(false, true) {
-		return false
-	}
-	pedido := time.Now()
-	c.refrescos.Add(1)
-	go func() {
-		defer c.refrescos.Done()
-		defer c.refrescandoCT.Store(false)
-		ctx, cancel := context.WithTimeout(c.base, timeoutVacantesComputrabajo*time.Duration(max(c.numCuentas, 1)))
-		defer cancel()
-		select {
-		case c.semCT <- struct{}{}:
-		case <-ctx.Done():
-			return
-		}
-		defer func() { <-c.semCT }()
-		// Mientras se esperaba el navegador, otro (p. ej. el proceso automático) pudo dejarla al día.
-		if lista, en := c.ofertasEnCache(); en.After(pedido) && tieneConteos(lista) {
-			return
-		}
-		if _, err := c.consultarVacantesConNavegador(ctx, true); err != nil && c.base.Err() == nil {
-			log.Printf("[!] No se pudo actualizar la lista de vacantes en segundo plano: %v", err)
-			_, mensaje := traducirErrorComputrabajo(err)
-			c.cambios.emitir("vacantes", map[string]string{"error": mensaje})
-		}
-	}()
-	return true
-}
-
-// PrecalentarSiConfigurado abre Chrome e inicia sesión en Computrabajo al arrancar el servidor
-// cuando RRHH_PRECALENTAR_COMPUTRABAJO=true, para que la primera consulta no pague ese arranque
-// (varios segundos). Por defecto está apagado: arrancar Chrome cierra el que use el mismo perfil.
+// PrecalentarSiConfigurado abría Chrome al arrancar (RRHH_PRECALENTAR_COMPUTRABAJO=true). Con las ventanas
+// estrictas no se abre el portal fuera de una ejecución programada, así que no hace nada salvo avisar.
 func (c *ControladorRRHH) PrecalentarSiConfigurado() {
-	if !strings.EqualFold(os.Getenv("RRHH_PRECALENTAR_COMPUTRABAJO"), "true") || !c.cfg.ValidarCredenciales() {
+	if !strings.EqualFold(os.Getenv("RRHH_PRECALENTAR_COMPUTRABAJO"), "true") {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(c.base, 2*time.Minute)
-		defer cancel()
-		select {
-		case c.semCT <- struct{}{}:
-			defer func() { <-c.semCT }()
-		case <-ctx.Done():
-			return
+	if err := c.permitirComputrabajo(); err != nil {
+		log.Printf("[*] Precalentado de Computrabajo omitido: el portal solo se abre en las ventanas programadas")
+		return
+	}
+}
+
+func vacantesV1DesdeCatalogo(catalogo []modelos.VacanteCatalogo, estaExcluida func(string) bool) []VacanteComputrabajo {
+	salida := make([]VacanteComputrabajo, 0, len(catalogo))
+	for _, cat := range catalogo {
+		excluida := cat.Excluida
+		if !excluida && cat.Origen != "correo" && estaExcluida != nil {
+			excluida = estaExcluida(cat.Titulo)
 		}
-		if err := c.fuenteComputrabajo(0).AsegurarAutenticacion(ctx); err != nil {
-			log.Printf("[!] No se pudo precalentar Computrabajo: %v", err)
+		errMsg := ""
+		if cat.ErrorConteo != nil {
+			errMsg = *cat.ErrorConteo
+		}
+		v := VacanteComputrabajo{
+			ID:              cat.ID,
+			Slug:            cat.Slug,
+			Titulo:          cat.Titulo,
+			URLCandidatos:   cat.URLCandidatos,
+			TotalCandidatos: cat.TotalInscritosPortal,
+			ErrorConteo:     errMsg,
+			Excluida:        excluida,
+			Procesada:       cat.Procesada,
+			Origen:          cat.Origen,
+		}
+		if cat.Resumen != nil && cat.Procesada {
+			v.Resumen = &ResumenAnalizados{
+				Postulados: cat.Resumen.Postulados,
+				Aptos:      cat.Resumen.Aptos,
+				NoAptos:    cat.Resumen.NoAptos,
+				Pendientes: cat.Resumen.Pendientes,
+				Semilleros: cat.Resumen.Semilleros,
+			}
+		}
+		salida = append(salida, v)
+	}
+	return salida
+}
+
+// --- Adaptación de ControladorRRHH como PuertaPortalComputrabajo ---
+
+// CredencialesValidas verifica si hay credenciales configuradas de Computrabajo.
+func (c *ControladorRRHH) CredencialesValidas() bool {
+	return c.cfg != nil && c.cfg.ValidarCredenciales()
+}
+
+// ComputrabajoDesactivado indica si la búsqueda en el portal está apagada por configuración.
+func (c *ControladorRRHH) ComputrabajoDesactivado() bool {
+	return c.cfg != nil && c.cfg.ComputrabajoDesactivado
+}
+
+// LeerVacantesPortal obtiene las vacantes activas y sus conteos serializando con semComputrabajo.
+func (c *ControladorRRHH) LeerVacantesPortal(ctx context.Context, contar bool, alContar func(id string, total *int, estado, errMsg string)) ([]ofertaConConteo, error) {
+	return c.consultarVacantesConAviso(ctx, contar, alContar)
+}
+
+// LeerVacanteCorreo retorna el conteo actual del buzón de correo.
+func (c *ControladorRRHH) LeerVacanteCorreo() *ofertaConConteo {
+	return c.vacanteCorreo()
+}
+
+// EstaExcluida indica si una vacante está excluida por configuración.
+func (c *ControladorRRHH) EstaExcluida(titulo string) bool {
+	return c.estaExcluida(titulo)
+}
+
+// AdquirirNavegador toma el semáforo exclusivo del navegador de Computrabajo.
+func (c *ControladorRRHH) AdquirirNavegador(ctx context.Context) error {
+	select {
+	case c.semComputrabajo <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// LiberarNavegador libera el semáforo del navegador de Computrabajo.
+func (c *ControladorRRHH) LiberarNavegador() {
+	c.muUsoCT.Lock()
+	if !c.usoCT.IsZero() {
+		c.usoCT = time.Now() // la pausa de cambio de cuenta se cuenta desde que se dejó de usar el portal
+	}
+	c.muUsoCT.Unlock()
+	<-c.semComputrabajo
+}
+
+// marcarUsoCuenta anota que el portal se está usando (o se acaba de usar) con la cuenta.
+func (c *ControladorRRHH) marcarUsoCuenta(cuenta int) {
+	c.muUsoCT.Lock()
+	c.cuentaUsoCT, c.usoCT = cuenta, time.Now()
+	c.muUsoCT.Unlock()
+}
+
+// RestantePausaCuenta es cuánto falta de RRHH_CT_PAUSA_CAMBIO_CUENTA_SEG para entrar con la cuenta tras haber
+// usado otra (0 si es la misma o ya pasó).
+func (c *ControladorRRHH) RestantePausaCuenta(cuenta int) time.Duration {
+	c.muUsoCT.Lock()
+	defer c.muUsoCT.Unlock()
+	if c.usoCT.IsZero() || c.cuentaUsoCT == cuenta {
+		return 0
+	}
+	return max(c.cfg.RitmoCT.PausaCambioCuenta-time.Since(c.usoCT), 0)
+}
+
+// entrarCuenta espera esa pausa con el navegador ya tomado (nadie más cambia de cuenta mientras tanto) y marca
+// el uso. Es el paso obligado antes de fuenteComputrabajo.
+func (c *ControladorRRHH) entrarCuenta(ctx context.Context, cuenta int) error {
+	if d := c.RestantePausaCuenta(cuenta); d > 0 {
+		log.Printf("[*] Pausa de %s antes de pasar a la cuenta %d de Computrabajo", d.Round(time.Second), cuenta+1)
+		esperar := c.esperarCT
+		if esperar == nil {
+			esperar = esperarReal
+		}
+		if !esperar(ctx, d) {
+			return ctx.Err()
+		}
+	}
+	c.marcarUsoCuenta(cuenta)
+	return nil
+}
+
+// FuenteDeOferta retorna y autentica la fuente de candidatos de Computrabajo para la cuenta indicada.
+func (c *ControladorRRHH) FuenteDeOferta(ctx context.Context, cuenta int) (orquestador.FuenteCandidatos, error) {
+	if c.cfg.ComputrabajoDesactivado {
+		return nil, ErrComputrabajoDesactivado
+	}
+	if err := c.permitirComputrabajo(); err != nil {
+		return nil, err
+	}
+	if err := c.entrarCuenta(ctx, cuenta); err != nil {
+		return nil, err
+	}
+	fuente := c.fuenteComputrabajo(cuenta)
+	cand, ok := fuente.(orquestador.FuenteCandidatos)
+	if !ok {
+		return nil, errors.New("la fuente de Computrabajo configurada no permite analizar candidatos")
+	}
+	if err := fuente.AsegurarAutenticacion(ctx); err != nil {
+		if bloqueoPortalEn(err, "") == nil {
 			c.descartarFuenteComputrabajo()
-			return
 		}
-		log.Printf("[*] Computrabajo precalentado: sesión lista")
-	}()
+		return nil, err
+	}
+	return cand, nil
+}
+
+// --- Adaptación de ControladorRRHH como PortalBarridoComputrabajo (barrido de las ventanas) ---
+
+// NumeroCuentas es cuántas cuentas de Computrabajo hay configuradas.
+func (c *ControladorRRHH) NumeroCuentas() int { return max(c.numCuentas, 1) }
+
+// LeerOfertasCuenta lee /Company/Offers de una cuenta (con el conteo del resumen, sin abrir listados).
+func (c *ControladorRRHH) LeerOfertasCuenta(ctx context.Context, cuenta int, vistas map[string]bool) ([]ofertaConConteo, error) {
+	if c.cfg.ComputrabajoDesactivado {
+		return nil, ErrComputrabajoDesactivado
+	}
+	if err := c.AdquirirNavegador(ctx); err != nil {
+		return nil, err
+	}
+	defer c.LiberarNavegador()
+	if err := c.permitirComputrabajo(); err != nil {
+		return nil, err
+	}
+	return c.consultarCuentaAviso(ctx, cuenta, false, vistas, nil)
+}
+
+// EsperarEntreVacantes aplica la pausa del ritmo entre dos vacantes de la misma cuenta.
+func (c *ControladorRRHH) EsperarEntreVacantes(ctx context.Context) error {
+	if err := c.AdquirirNavegador(ctx); err != nil {
+		return err
+	}
+	defer c.LiberarNavegador()
+	if f, ok := c.ofertasCT.(interface{ EsperarEntreVacantes(context.Context) error }); ok {
+		return f.EsperarEntreVacantes(ctx)
+	}
+	return nil
+}
+
+// GuardarListaVacantes deja la lista leída en la ventana para que la pantalla la sirva hasta la siguiente.
+func (c *ControladorRRHH) GuardarListaVacantes(ofertas []ofertaConConteo) {
+	c.guardarOfertasEnCache(c.conCorreoActual(ofertas))
+}
+
+// DescartarNavegador cierra el navegador de Computrabajo para reiniciar sesión limpia.
+func (c *ControladorRRHH) DescartarNavegador() {
+	c.descartarFuenteComputrabajo()
+}
+
+// PrepararFuenteCorreo sincroniza el buzón y entrega el AgenteCorreo como FuenteCandidatos.
+func (c *ControladorRRHH) PrepararFuenteCorreo(ctx context.Context, emitir func(tipo string, datos any)) orquestador.FuenteCandidatos {
+	buzon := c.agenteCorreo()
+	if emitir != nil {
+		emitir("correo.leyendo", map[string]string{"buzon": c.cfg.CorreoUsuario})
+	}
+	revisados, guardadas, err := buzon.ProcesarNuevos(ctx)
+	if err != nil && ctx.Err() == nil {
+		log.Printf("[!] Análisis correo: no se pudo leer el buzón: %v", err)
+		if emitir != nil {
+			emitir("correo.error", map[string]string{"mensaje": err.Error()})
+		}
+	} else if emitir != nil {
+		emitir("correo.leido", map[string]int{"correos_revisados": revisados, "hojas_de_vida_nuevas": guardadas})
+	}
+	return buzon
 }

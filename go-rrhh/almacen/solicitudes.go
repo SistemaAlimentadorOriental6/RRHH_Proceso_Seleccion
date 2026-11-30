@@ -53,14 +53,9 @@ type Contacto struct{ Correo, Telefono string }
 
 func normalizarCorreo(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 
-// normalizarTelefono deja un celular colombiano de 10 dígitos sin el prefijo del país ("" si no lo es).
-func normalizarTelefono(s string) string {
-	d := strings.TrimPrefix(soloDigitos(s), "57")
-	if len(d) != 10 {
-		return ""
-	}
-	return d
-}
+// normalizarTelefono deja un celular colombiano de 10 dígitos sin el prefijo del país ("" si no lo es:
+// un fijo no se guarda como celular).
+func normalizarTelefono(s string) string { return utilidades.NormalizarCelular(s) }
 
 // historialTx agrega un renglón a la línea de tiempo del candidato. detalle no debe llevar datos personales.
 func historialTx(ctx context.Context, tx *sql.Tx, postulacion []byte, tipo string, detalle any) error {
@@ -94,6 +89,12 @@ func (a *Almacen) guardarContacto(ctx context.Context, tx *sql.Tx, postulacion [
 		id, postulacion, tipo, a.claves.Pseudonimo(tipo+":"+valor), cifrado, momento)
 }
 
+// bloquearPostulacion pone en fila, sobre la misma postulación, a quienes escriben su contacto.
+func bloquearPostulacion(ctx context.Context, tx *sql.Tx, postulacion []byte) error {
+	var id []byte
+	return tx.QueryRowContext(ctx, `SELECT id FROM postulaciones WHERE id = ? FOR UPDATE`, postulacion).Scan(&id)
+}
+
 // contacto devuelve el correo y el celular más recientes del candidato (descifrados).
 func (a *Almacen) contacto(ctx context.Context, q consultor, postulacion []byte) (Contacto, error) {
 	var c Contacto
@@ -116,8 +117,8 @@ func (a *Almacen) contacto(ctx context.Context, q consultor, postulacion []byte)
 		switch {
 		case tipo == "correo" && c.Correo == "":
 			c.Correo = valor
-		case tipo == "telefono" && c.Telefono == "":
-			c.Telefono = valor
+		case tipo == "telefono" && c.Telefono == "" && normalizarTelefono(valor) != "":
+			c.Telefono = valor // los fijos guardados antes de filtrarlos se ignoran
 		}
 	}
 	return c, filas.Err()
@@ -160,10 +161,47 @@ func (a *Almacen) GuardarContacto(ctx context.Context, postulacionID, correo, te
 	}
 	momento := time.Now().UTC()
 	return a.enTx(ctx, func(tx *sql.Tx) error {
+		if err := bloquearPostulacion(ctx, tx, postulacion); err != nil {
+			return err
+		}
 		if err := a.guardarContacto(ctx, tx, postulacion, "correo", normalizarCorreo(correo), momento); err != nil {
 			return err
 		}
 		return a.guardarContacto(ctx, tx, postulacion, "telefono", normalizarTelefono(telefono), momento)
+	})
+}
+
+// GuardarContactoCV registra el correo y el celular hallados en la hoja de vida durante el análisis
+// normal, solo si la postulación aún no tiene uno válido de ese tipo: no pisa el que ya había (p. ej.
+// uno confirmado o corregido por el candidato) aunque la hoja de vida diga otro.
+func (a *Almacen) GuardarContactoCV(ctx context.Context, postulacionID, correo, celular string) error {
+	postulacion, err := idBytes(postulacionID)
+	if err != nil {
+		return err
+	}
+	correo, celular = normalizarCorreo(correo), normalizarTelefono(celular)
+	if correo == "" && celular == "" {
+		return nil
+	}
+	momento := time.Now().UTC()
+	return a.enTx(ctx, func(tx *sql.Tx) error {
+		// Sin el bloqueo, dos guardados a la vez leen "sin celular" y ambos insertan el suyo.
+		if err := bloquearPostulacion(ctx, tx, postulacion); err != nil {
+			return err
+		}
+		actual, err := a.contacto(ctx, tx, postulacion)
+		if err != nil {
+			return err
+		}
+		if actual.Correo == "" {
+			if err := a.guardarContacto(ctx, tx, postulacion, "correo", correo, momento); err != nil {
+				return err
+			}
+		}
+		if actual.Telefono == "" {
+			return a.guardarContacto(ctx, tx, postulacion, "telefono", celular, momento)
+		}
+		return nil
 	})
 }
 
@@ -187,6 +225,9 @@ func (a *Almacen) PausarPorDatos(ctx context.Context, oferta modelos.OfertaLabor
 	momento := time.Now().UTC()
 
 	return a.enTx(ctx, func(tx *sql.Tx) error {
+		if err := bloquearPostulacion(ctx, tx, postulacion); err != nil {
+			return err
+		}
 		for _, i := range c.IntentosCedula {
 			if err := historialTx(ctx, tx, postulacion, "cedula.busqueda", map[string]any{"metodo": i.Metodo, "hallada": i.Hallada}); err != nil {
 				return err

@@ -30,12 +30,6 @@ const (
 	maxEventosJob = 200000
 	// jobsRetenidos es cuántos análisis terminados se conservan para volver a ver su historial.
 	jobsRetenidos = 5
-	// vigenciaListaFresca es cuánto se reutiliza la lista de vacantes al pedirla desde la pantalla.
-	vigenciaListaFresca = 2 * time.Minute
-	// vigenciaCacheOfertas es cuánto se reutiliza la última lista de vacantes al buscar un id.
-	vigenciaCacheOfertas = 10 * time.Minute
-	// plazoResolverOferta acota la búsqueda de la vacante (puede abrir Chrome e iniciar sesión).
-	plazoResolverOferta = 3 * time.Minute
 )
 
 var reIDOferta = regexp.MustCompile(`^[A-Za-z0-9]{8,64}$`)
@@ -244,13 +238,31 @@ type FabricaAnalizador func(fuente orquestador.FuenteCandidatos, opts orquestado
 
 // --- Estado del controlador asociado a los jobs ---
 
-// jobEnCursoActual devuelve el job activo o nil. Solo hay uno a la vez: hay un único Chrome con la
-// sesión de Computrabajo y la ADRES atiende una consulta por vez.
-func (c *ControladorRRHH) jobEnCursoActual() *JobAnalisis {
+func (c *ControladorRRHH) jobEnCursoLocal() *JobAnalisis {
 	c.muJob.Lock()
 	defer c.muJob.Unlock()
 	if c.jobActual != nil && c.jobActual.enCurso() {
 		return c.jobActual
+	}
+	return nil
+}
+
+// jobEnCursoActual devuelve el job activo (v1 o v2) o nil.
+func (c *ControladorRRHH) jobEnCursoActual() *JobAnalisis {
+	if local := c.jobEnCursoLocal(); local != nil {
+		return local
+	}
+	if c.servicioAnalisis != nil {
+		if activo := c.servicioAnalisis.JobActivo(); activo != nil {
+			return &JobAnalisis{
+				ID:       activo.ID,
+				OfertaID: activo.OfertaID,
+				Titulo:   activo.Titulo,
+				Inicio:   activo.CreadoEn,
+				estado:   activo.Estado,
+				resumen:  activo.Resumen,
+			}
+		}
 	}
 	return nil
 }
@@ -332,7 +344,21 @@ func (c *ControladorRRHH) ofertasEnCache() ([]ofertaConConteo, time.Time) {
 // traducirErrorComputrabajo convierte un error de lectura en código HTTP y mensaje para el cliente.
 // codigo 0 significa que el cliente cerró la conexión y no hay nada que responder.
 func traducirErrorComputrabajo(err error) (int, string) {
+	var fuera *ErrFueraDeVentanaComputrabajo
+	var enfriada *ErrCuentaEnEnfriamiento
 	switch {
+	case errors.As(err, &fuera):
+		return http.StatusLocked, fuera.Error()
+	case errors.As(err, &enfriada):
+		return http.StatusLocked, enfriada.Error()
+	case errors.Is(err, agentes.ErrCuentaEnUso):
+		return http.StatusConflict, "La cuenta de Computrabajo está abierta en otra sesión; la corrida se detuvo para no forzar el acceso"
+	case errors.Is(err, agentes.ErrDesafioVerificacion):
+		return http.StatusServiceUnavailable, "Computrabajo pidió una verificación (captcha o bloqueo); la corrida se detuvo"
+	case errors.Is(err, agentes.ErrPortalRestringido):
+		return http.StatusServiceUnavailable, "Computrabajo restringió el acceso; la corrida se detuvo"
+	case errors.Is(err, agentes.ErrCortacircuitosAbierto):
+		return http.StatusServiceUnavailable, "Se detuvo la navegación en Computrabajo por una alerta del portal"
 	case errors.Is(err, context.Canceled):
 		return 0, ""
 	case errors.Is(err, context.DeadlineExceeded):
@@ -344,9 +370,9 @@ func traducirErrorComputrabajo(err error) (int, string) {
 	}
 }
 
-// resolverOferta busca la vacante activa por su id (parámetro oi). Usa la lista reciente si existe;
-// si no, la lee en vivo.
-func (c *ControladorRRHH) resolverOferta(ctx context.Context, id string) (*modelos.OfertaLaboral, error) {
+// resolverOferta busca la vacante activa por su id (parámetro oi) en la última lista leída en una ventana
+// programada. Nunca abre Chrome: si no está, devuelve nil.
+func (c *ControladorRRHH) resolverOferta(_ context.Context, id string) (*modelos.OfertaLaboral, error) {
 	buscar := func(lista []ofertaConConteo) *modelos.OfertaLaboral {
 		for _, o := range lista {
 			if strings.EqualFold(o.ID, id) {
@@ -357,17 +383,7 @@ func (c *ControladorRRHH) resolverOferta(ctx context.Context, id string) (*model
 		return nil
 	}
 
-	if lista, en := c.ofertasEnCache(); len(lista) > 0 && time.Since(en) < vigenciaCacheOfertas {
-		if o := buscar(lista); o != nil {
-			return o, nil
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, plazoResolverOferta)
-	defer cancel()
-	lista, err := c.consultarVacantesComputrabajo(ctx, false)
-	if err != nil {
-		return nil, err
-	}
+	lista, _ := c.ofertasEnCache()
 	return buscar(lista), nil
 }
 
@@ -396,6 +412,7 @@ func opcionesAnalisis(q url.Values) (orquestador.OpcionesAnalisis, error) {
 			return opts, err
 		}
 	}
+	opts.Solo = strings.TrimSpace(q.Get("solo"))
 	if v := q.Get("limite"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 0 {
@@ -449,9 +466,11 @@ func (c *ControladorRRHH) ejecutarJobAnalisis(ctx context.Context, job *JobAnali
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[PANIC] análisis %s: %v", job.ID, r)
-			c.semCT <- struct{}{} // el defer del cupo del job ya corrió: se retoma para cerrar Chrome
-			c.descartarFuenteComputrabajo()
-			<-c.semCT
+			if oferta.ID != agentes.IDOfertaCorreo {
+				c.semComputrabajo <- struct{}{} // el defer del cupo del job ya corrió: se retoma para cerrar Chrome
+				c.descartarFuenteComputrabajo()
+				<-c.semComputrabajo
+			}
 			fallar("error interno durante el análisis", nil)
 		}
 	}()
@@ -478,20 +497,26 @@ func (c *ControladorRRHH) ejecutarJobAnalisis(ctx context.Context, job *JobAnali
 		}
 		candidatos = buzon
 	} else {
-		// Un solo navegador con el perfil de Computrabajo: si una consulta de vacantes lo tiene, se espera.
-		select {
-		case c.semCT <- struct{}{}:
-		default:
-			job.Emitir("job.en_espera", map[string]string{"motivo": "esperando que termine una consulta de vacantes en Computrabajo"})
-			select {
-			case c.semCT <- struct{}{}:
-			case <-ctx.Done():
-				job.Emitir("job.cancelado", map[string]any{"duracion_ms": time.Since(t0).Milliseconds()})
-				job.terminar(jobCancelado, nil)
-				return
-			}
+		if err := c.permitirComputrabajoManual(); err != nil {
+			fallar(err.Error(), nil)
+			return
 		}
-		defer func() { <-c.semCT }()
+		// Un solo navegador con el perfil de Computrabajo: si una consulta de vacantes lo tiene, se espera.
+		if !c.tomarCupoJob(ctx, job, c.semComputrabajo, "esperando que termine una consulta de vacantes en Computrabajo") {
+			job.Emitir("job.cancelado", map[string]any{"duracion_ms": time.Since(t0).Milliseconds()})
+			job.terminar(jobCancelado, nil)
+			return
+		}
+		defer c.LiberarNavegador()
+		if err := c.permitirComputrabajoManual(); err != nil {
+			fallar(err.Error(), nil)
+			return
+		}
+		if err := c.entrarCuenta(ctx, oferta.Cuenta); err != nil {
+			job.Emitir("job.cancelado", map[string]any{"duracion_ms": time.Since(t0).Milliseconds()})
+			job.terminar(jobCancelado, nil)
+			return
+		}
 
 		fuente := c.fuenteComputrabajo(oferta.Cuenta)
 		var ok bool
@@ -512,6 +537,14 @@ func (c *ControladorRRHH) ejecutarJobAnalisis(ctx context.Context, job *JobAnali
 			return
 		}
 	}
+
+	// ADRES y el renderizador son compartidos con el correo y las reanudaciones (24/7).
+	if !c.tomarCupoJob(ctx, job, c.semValidadores, "esperando que terminen otras validaciones (ADRES)") {
+		job.Emitir("job.cancelado", map[string]any{"duracion_ms": time.Since(t0).Milliseconds()})
+		job.terminar(jobCancelado, nil)
+		return
+	}
+	defer func() { <-c.semValidadores }()
 
 	analizador := c.fabricaAnalizador(candidatos, opts, job)
 	defer analizador.Cerrar()
@@ -538,6 +571,22 @@ func (c *ControladorRRHH) ejecutarJobAnalisis(ctx context.Context, job *JobAnali
 	}
 }
 
+// tomarCupoJob toma el semáforo; si está ocupado avisa "en espera" al job. false si se canceló.
+func (c *ControladorRRHH) tomarCupoJob(ctx context.Context, job *JobAnalisis, sem chan struct{}, motivo string) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	default:
+	}
+	job.Emitir("job.en_espera", map[string]string{"motivo": motivo})
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
 // avisarJob publica el estado de un análisis (en_curso, completado, error, cancelado).
 func (c *ControladorRRHH) avisarJob(job *JobAnalisis) {
 	e := job.estadoJob()
@@ -556,14 +605,27 @@ func (c *ControladorRRHH) slugDe(oferta modelos.OfertaLaboral) string {
 // ManejarAnalizarVacante analiza los postulados de una vacante y transmite el avance por SSE.
 // Si ya hay un análisis en curso de la misma vacante, se une a él en vez de duplicar el trabajo.
 func (c *ControladorRRHH) ManejarAnalizarVacante(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Deprecation", "true")
 	id := r.PathValue("id")
 	if !reIDOferta.MatchString(id) {
 		ResponderJSON(w, http.StatusBadRequest, map[string]string{"error": "identificador de vacante inválido"})
 		return
 	}
-	if !c.cfg.ValidarCredenciales() {
+	// Computrabajo solo se abre en las ventanas programadas; las peticiones manuales siempre se rechazan.
+	if !strings.EqualFold(id, agentes.IDOfertaCorreo) && !c.cfg.ComputrabajoDesactivado {
+		if err := c.permitirComputrabajoManual(); err != nil {
+			traducirErrorV2(w, err)
+			return
+		}
+	}
+	// El correo no usa el portal: no exige credenciales ni que Computrabajo esté activo.
+	if !strings.EqualFold(id, agentes.IDOfertaCorreo) && !c.cfg.ValidarCredenciales() {
+		mensaje := "Credenciales de Computrabajo no configuradas (COMPUTRABAJO_USUARIO y COMPUTRABAJO_CONTRASENA en .env)"
+		if c.cfg.ComputrabajoDesactivado {
+			mensaje = ErrComputrabajoDesactivado.Error()
+		}
 		ResponderJSON(w, http.StatusServiceUnavailable, map[string]string{
-			"error": "Credenciales de Computrabajo no configuradas (COMPUTRABAJO_USUARIO y COMPUTRABAJO_CONTRASENA en .env)",
+			"error": mensaje,
 		})
 		return
 	}
@@ -575,6 +637,11 @@ func (c *ControladorRRHH) ManejarAnalizarVacante(w http.ResponseWriter, r *http.
 
 	if activo := c.jobEnCursoActual(); activo != nil {
 		if strings.EqualFold(activo.OfertaID, id) {
+			if c.buscarJob(activo.ID) == nil && c.controladoresV2 != nil {
+				r.SetPathValue("id", activo.ID)
+				c.controladoresV2.ManejarEventosJob(w, r)
+				return
+			}
 			c.transmitirJob(w, r, activo)
 			return
 		}
@@ -708,6 +775,10 @@ func (c *ControladorRRHH) transmitirJob(w http.ResponseWriter, r *http.Request, 
 
 // ManejarListaJobs lista los análisis recientes (el último primero).
 func (c *ControladorRRHH) ManejarListaJobs(w http.ResponseWriter, r *http.Request) {
+	if c.trabajosDB != nil && c.controladoresV2 != nil {
+		c.controladoresV2.ManejarListarJobs(w, r)
+		return
+	}
 	c.muJob.Lock()
 	jobs := append([]*JobAnalisis(nil), c.jobs...)
 	c.muJob.Unlock()
@@ -722,27 +793,39 @@ func (c *ControladorRRHH) ManejarListaJobs(w http.ResponseWriter, r *http.Reques
 // ManejarJob devuelve el estado de un análisis.
 func (c *ControladorRRHH) ManejarJob(w http.ResponseWriter, r *http.Request) {
 	job := c.buscarJob(r.PathValue("id"))
-	if job == nil {
-		ResponderJSON(w, http.StatusNotFound, map[string]string{"error": "análisis no encontrado"})
+	if job != nil {
+		ResponderJSON(w, http.StatusOK, job.estadoJob())
 		return
 	}
-	ResponderJSON(w, http.StatusOK, job.estadoJob())
+	if c.trabajosDB != nil && c.controladoresV2 != nil {
+		c.controladoresV2.ManejarObtenerJob(w, r)
+		return
+	}
+	ResponderJSON(w, http.StatusNotFound, map[string]string{"error": "análisis no encontrado"})
 }
 
 // ManejarEventosJob transmite (o reproduce) los eventos de un análisis ya creado.
 func (c *ControladorRRHH) ManejarEventosJob(w http.ResponseWriter, r *http.Request) {
 	job := c.buscarJob(r.PathValue("id"))
-	if job == nil {
-		ResponderJSON(w, http.StatusNotFound, map[string]string{"error": "análisis no encontrado"})
+	if job != nil {
+		c.transmitirJob(w, r, job)
 		return
 	}
-	c.transmitirJob(w, r, job)
+	if c.trabajosDB != nil && c.controladoresV2 != nil {
+		c.controladoresV2.ManejarEventosJob(w, r)
+		return
+	}
+	ResponderJSON(w, http.StatusNotFound, map[string]string{"error": "análisis no encontrado"})
 }
 
 // ManejarCancelarJob detiene un análisis en curso. Lo ya analizado queda guardado.
 func (c *ControladorRRHH) ManejarCancelarJob(w http.ResponseWriter, r *http.Request) {
 	job := c.buscarJob(r.PathValue("id"))
 	if job == nil {
+		if c.trabajosDB != nil && c.controladoresV2 != nil {
+			c.controladoresV2.ManejarCancelarJob(w, r)
+			return
+		}
 		ResponderJSON(w, http.StatusNotFound, map[string]string{"error": "análisis no encontrado"})
 		return
 	}
@@ -754,36 +837,49 @@ func (c *ControladorRRHH) ManejarCancelarJob(w http.ResponseWriter, r *http.Requ
 	ResponderJSON(w, http.StatusAccepted, map[string]string{"id": job.ID, "estado": "cancelando"})
 }
 
-// tituloDeOferta encuentra el título de la vacante sin abrir Chrome si es posible: primero el job
-// activo, luego la última lista leída (aunque esté vencida) y, por último, una lectura en vivo.
+// tituloDeOferta encuentra el título de la vacante sin abrir Chrome si es posible.
 func (c *ControladorRRHH) tituloDeOferta(ctx context.Context, id string) (string, error) {
+	if titulo, ok, err := c.tituloDeOfertaSinBloqueo(ctx, id); err != nil {
+		return "", err
+	} else if ok {
+		return titulo, nil
+	}
+	// Sin respaldo en vivo: Computrabajo solo se abre en las ventanas programadas.
+	return "", fmt.Errorf("%w: vacante %q", ErrNoEncontrado, id)
+}
+
+func (c *ControladorRRHH) tituloDeOfertaSinBloqueo(ctx context.Context, id string) (string, bool, error) {
 	if job := c.jobEnCursoActual(); job != nil && strings.EqualFold(job.OfertaID, id) {
-		return job.Titulo, nil
+		return job.Titulo, true, nil
+	}
+	if c.catalogoDB != nil {
+		catalogo, err := c.catalogoDB.CatalogoVacantes(ctx, true, "todos")
+		if err != nil {
+			return "", false, err
+		}
+		for _, v := range catalogo {
+			if strings.EqualFold(v.ID, id) || strings.EqualFold(v.IDClave, id) || strings.EqualFold(v.Slug, id) {
+				return v.Titulo, true, nil
+			}
+		}
+	}
+	if o, err := c.repositorio.ResolverOferta(id); err == nil && o != nil {
+		return o.Titulo, true, nil
+	} else if err != nil && !errors.Is(err, ErrNoEncontrado) {
+		return "", false, err
 	}
 	if lista, _ := c.ofertasEnCache(); len(lista) > 0 {
 		for _, o := range lista {
 			if strings.EqualFold(o.ID, id) {
-				return o.Titulo, nil
+				return o.Titulo, true, nil
 			}
 		}
 	}
-	if c.jobEnCursoActual() != nil {
-		return "", fmt.Errorf("%w: hay un análisis en curso y la vacante no está en la lista guardada", ErrNoEncontrado)
-	}
-	oferta, err := c.resolverOferta(ctx, id)
-	if err != nil {
-		return "", err
-	}
-	if oferta == nil {
-		return "", fmt.Errorf("%w: vacante %q", ErrNoEncontrado, id)
-	}
-	return oferta.Titulo, nil
+	return "", false, nil
 }
 
 // candidatosDeVacante lee los candidatos guardados de una vacante por su id de Computrabajo (con la base
-// distingue a las que comparten título) o, si no, por la carpeta de su título (solo archivos o vacante
-// importada de los JSON). Antes se buscaba solo por título y, con dos vacantes del mismo nombre, salía
-// la de cambios más recientes: la pantalla saltaba de una a otra.
+// distingue a las que comparten título) o, si no, por la carpeta de su título.
 func (c *ControladorRRHH) candidatosDeVacante(id, titulo string, conTexto bool) ([]modelos.Candidato, error) {
 	lista, err := c.candidatosOferta(id, "", conTexto)
 	if errors.Is(err, ErrNoEncontrado) || errors.Is(err, ErrParametro) {
@@ -792,24 +888,52 @@ func (c *ControladorRRHH) candidatosDeVacante(id, titulo string, conTexto bool) 
 	return lista, err
 }
 
-// ManejarCandidatosGuardadosVacante devuelve los candidatos ya analizados de una vacante, buscada por
-// su id de Computrabajo. A diferencia de /api/vacantes/{slug}/candidatos no se confunde cuando dos
-// vacantes comparten slug ("Operador(a)…" y "Operador…").
+// ManejarCandidatosGuardadosVacante devuelve los candidatos ya analizados de una vacante sin bloquear en el navegador de Computrabajo.
 func (c *ControladorRRHH) ManejarCandidatosGuardadosVacante(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if !reIDOferta.MatchString(id) {
 		ResponderJSON(w, http.StatusBadRequest, map[string]string{"error": "identificador de vacante inválido"})
 		return
 	}
-	titulo, err := c.tituloDeOferta(r.Context(), id)
-	if err != nil {
-		if errors.Is(err, ErrNoEncontrado) {
+
+	// Con MySQL activo, la consulta nunca toca el navegador de Computrabajo ni silencia errores de base de datos.
+	if c.catalogoDB != nil {
+		catalogo, err := c.catalogoDB.CatalogoVacantes(r.Context(), true, "todos")
+		if err != nil {
+			ResponderJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "No fue posible consultar las vacantes en la base de datos"})
+			return
+		}
+		var elegida *modelos.VacanteCatalogo
+		for i := range catalogo {
+			if strings.EqualFold(catalogo[i].ID, id) || strings.EqualFold(catalogo[i].IDClave, id) || strings.EqualFold(catalogo[i].Slug, id) {
+				elegida = &catalogo[i]
+				break
+			}
+		}
+		if elegida == nil {
+			responderError(w, fmt.Errorf("%w: vacante %q", ErrNoEncontrado, id))
+			return
+		}
+		if !elegida.Procesada {
+			ResponderJSONConETag(w, r, []CandidatoVacante{})
+			return
+		}
+		candidatos, err := c.candidatosOferta(elegida.IDClave, "", false)
+		if err != nil {
 			responderError(w, err)
 			return
 		}
-		if codigo, mensaje := traducirErrorComputrabajo(err); codigo != 0 {
-			ResponderJSON(w, codigo, map[string]string{"error": mensaje})
-		}
+		ResponderJSONConETag(w, r, conSlug(candidatos))
+		return
+	}
+
+	titulo, ok, err := c.tituloDeOfertaSinBloqueo(r.Context(), id)
+	if err != nil {
+		responderError(w, err)
+		return
+	}
+	if !ok {
+		responderError(w, fmt.Errorf("%w: vacante %q", ErrNoEncontrado, id))
 		return
 	}
 
@@ -817,7 +941,7 @@ func (c *ControladorRRHH) ManejarCandidatosGuardadosVacante(w http.ResponseWrite
 	if err != nil {
 		if errors.Is(err, ErrNoEncontrado) {
 			log.Printf("[!] Sin candidatos guardados para la vacante %s (%q): %v", id, titulo, err)
-			ResponderJSON(w, http.StatusOK, []CandidatoVacante{}) // vacante sin análisis previo
+			ResponderJSON(w, http.StatusOK, []CandidatoVacante{})
 			return
 		}
 		responderError(w, err)

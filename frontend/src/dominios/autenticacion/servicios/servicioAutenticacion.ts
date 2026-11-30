@@ -25,10 +25,12 @@ interface UsuarioApi {
   correo: string;
   nombre: string;
   cargo: string;
+  rol: string;
+  cedula?: string;
 }
 
 function aUsuario(u: UsuarioApi): UsuarioAutenticado {
-  return { id: u.id, correoElectronico: u.correo, nombreCompleto: u.nombre, cargo: u.cargo };
+  return { id: u.id, correoElectronico: u.correo, nombreCompleto: u.nombre, cargo: u.cargo, rol: u.rol, cedula: u.cedula };
 }
 
 /** Implementación contra el backend Go (/api/auth/*), desacoplada de la capa de presentación. */

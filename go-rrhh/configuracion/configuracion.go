@@ -1,13 +1,49 @@
 package configuracion
 
 import (
+	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/joho/godotenv"
 )
+
+// VentanasComputrabajo son los horarios del barrido automático en Computrabajo (L-V 08:00, 12:00 y 17:00).
+// Si PermiteManual está activo (RRHH_CT_PERMITE_MANUAL, por defecto true), RRHH también puede disparar un
+// análisis puntual desde la pantalla cuando lo necesite; el correo y los validadores externos operan 24/7.
+type VentanasComputrabajo struct {
+	Horarios    []string       // RRHH_VENTANAS_COMPUTRABAJO: "HH:MM" en ZonaHoraria (08:00, 12:00 y 17:00)
+	Dias        []time.Weekday // RRHH_VENTANAS_DIAS: 0=domingo..6=sábado (lunes a viernes)
+	ZonaHoraria string         // RRHH_ZONA_HORARIA (America/Bogota)
+	// TimeoutCorrida (RRHH_CT_TIMEOUT_CORRIDA_MIN, 210 min) es lo maximo que dura una corrida: siempre menos de
+	// 4 h, la separación mínima entre ventanas, para que no se solapen.
+	TimeoutCorrida time.Duration
+	// PermiteManual (RRHH_CT_PERMITE_MANUAL, defecto true) habilita el botón de análisis bajo demanda en la web.
+	PermiteManual bool
+}
+
+// RangoPausa es una espera aleatoria entre Min y Max.
+type RangoPausa struct{ Min, Max time.Duration }
+
+// RitmoComputrabajo son las pausas con que se recorre el portal para no parecer un robot (RRHH_CT_*).
+type RitmoComputrabajo struct {
+	PausaPagina, PausaFicha, PausaVacante RangoPausa
+	// PausaCarga (RRHH_CT_PAUSA_CARGA): entre cargas incrementales ("cargar más") de un mismo listado.
+	PausaCarga RangoPausa
+	// UmbralConocidos: candidatos ya conocidos seguidos tras los que se deja de paginar una vacante.
+	UmbralConocidos int
+	// CategoriasCF (RRHH_CT_CATEGORIAS_CF, opcional): categorías "cf" del portal a recorrer; vacía, solo la de la URL guardada (Recibidos); "todas", todas.
+	CategoriasCF []string
+	// Enfriamiento (RRHH_CT_ENFRIAMIENTO_MIN, 30): tras un captcha o restricción, cuánto queda detenida la cuenta
+	// aunque se pida un análisis manual o empiece una ventana.
+	Enfriamiento time.Duration
+	// PausaCambioCuenta (RRHH_CT_PAUSA_CAMBIO_CUENTA_SEG, 180): espera al pasar de una cuenta a otra seguidas.
+	PausaCambioCuenta time.Duration
+}
 
 // Configuracion centralizada del sistema de automatizacion RRHH en Go.
 type Configuracion struct {
@@ -16,6 +52,10 @@ type Configuracion struct {
 	URLOfertas          string
 	UsuarioComputrabajo string
 	ClaveComputrabajo   string
+	// ComputrabajoDesactivado (RRHH_COMPUTRABAJO_ACTIVO=false) deja solo el correo. En negativo para que el valor cero sea "activo".
+	ComputrabajoDesactivado bool
+	Ventanas                VentanasComputrabajo
+	RitmoCT                 RitmoComputrabajo
 
 	URLProcuraduria string
 	URLSarlaftONU   string
@@ -28,6 +68,14 @@ type Configuracion struct {
 	DirectorioDescargas   string
 	DirectorioPerfilCP    string
 	DirectorioPerfilAdres string
+	DirectorioPerfilSima  string
+
+	// SIMA (sima.agxproducts.com): cuenta con la que se registra la prueba psicosensométrica.
+	SimaUsuario, SimaClave string
+
+	// RutaLibreOffice es el ejecutable soffice que convierte los formatos Word a PDF (RRHH_SOFFICE). Vacía: se busca
+	// en el PATH y en la carpeta habitual de Windows.
+	RutaLibreOffice string
 
 	ArchivoSarlaftONU string
 
@@ -41,6 +89,10 @@ type Configuracion struct {
 	// Correo saliente (SMTP) y plataforma a la que se invita al candidato a completar sus datos.
 	SMTPHost, SMTPPuerto, SMTPUsuario, SMTPClave, SMTPRemitente string
 	URLPlataformaValidacion                                     string
+	// Correo de exámenes médicos: cuenta SMTP propia y destinatario de la solicitud de atención (validación personal).
+	ExamenesHost, ExamenesPuerto, ExamenesUsuario, ExamenesClave, ExamenesDestinatario string
+	// SIES24Destinatario recibe el resultado del estudio de seguridad (CORREO_SIES24_SMTP_RECIPIENT); sale por la cuenta SMTP de exámenes.
+	SIES24Destinatario string
 
 	// WhatsApp (API de nube de Meta): URL del número emisor, token y plantilla aprobada.
 	WhatsAppURL, WhatsAppToken, WhatsAppPlantilla string
@@ -65,7 +117,18 @@ type Configuracion struct {
 	APIKeyIA, ModeloIA string
 	// ProveedorIA elige dónde está la clave: "vertex" (Vertex AI, claves AQ.…), "aistudio" (Google AI Studio)
 	// o vacío (por defecto): se prueba el más probable según la clave y, si no tiene acceso, el otro.
+	// "ollama" usa un modelo local (OLLAMA_URL); no necesita clave.
 	ProveedorIA string
+	// OllamaURL es la dirección del servidor Ollama, sin / final (p. ej. http://192.168.90.25:11434).
+	OllamaURL string
+	// OllamaContexto es la ventana de contexto (tokens) que se pide al modelo local (OLLAMA_CONTEXTO).
+	OllamaContexto int
+	// ModeloRapidoIA es el modelo local para tareas cortas (género por nombre, desempate de interés en conducir):
+	// IA_MODEL_RAPIDO, p. ej. deepseek-r1:1.5b. Se llama sin razonamiento. Vacío: se usa el modelo principal.
+	ModeloRapidoIA string
+	// OllamaTimeoutSeg es cuánto espera cada respuesta del modelo local (OLLAMA_TIMEOUT_SEG). Un modelo en CPU
+	// tarda mucho más que la nube.
+	OllamaTimeoutSeg int
 
 	// Datos faltantes: cuando no se puede leer la cédula de un candidato se le pide con un enlace
 	// de un solo uso (token).
@@ -83,6 +146,32 @@ type Configuracion struct {
 	EdadMinimaContratacion int
 	EdadMaximaContratacion int
 	PoliticaVersion        string
+
+	// Citaciones por WhatsApp (migración 012). Go envía las plantillas y recibe las respuestas de Meta.
+	//   - WhatsAppVerifyToken: el que se escribe en Meta al configurar el webhook (GET de verificación).
+	//   - WhatsAppAppSecret: secreto de la app de Meta; firma cada aviso del webhook. Sin él no se aceptan respuestas.
+	//   - CitacionAutomatica: si el sistema cita solo a quien queda reclutado_p1 con la calificación de la IA.
+	//     Por defecto NO. Con RRHH_SOLICITUD_SOLO_PRUEBA activo y sin CitacionDestinoPrueba solo se cita a las
+	//     personas de prueba.
+	//   - CitacionDestinoPrueba: si se llena, las citaciones van a este número (con indicativo, ej.
+	//     573002473899) en vez del de la persona, y se puede citar a cualquiera aunque esté el modo de solo prueba.
+	//   - CitacionSalario: texto del salario que lleva la plantilla de invitación.
+	WhatsAppVerifyToken, WhatsAppAppSecret string
+	// WhatsAppBusinessAccountID (WABA) de donde Meta devuelve las definiciones de las plantillas.
+	WhatsAppBusinessAccountID string
+	// NotificacionExamenesAPersona (NOTIFICACION_EXAMENES_ENVIAR_A_PERSONA=1): la cola automática de exámenes médicos
+	// escribe al celular real de la persona. Sin ella (por defecto) todo sale al número de pruebas.
+	NotificacionExamenesAPersona bool
+	CitacionAutomatica           bool
+	CitacionDestinoPrueba        string
+	CitacionSalario              string
+
+	// Bucket de S3 donde se guardan los documentos que carga cada persona (AWS_*). Sin los cuatro, se guardan en disco.
+	AWSAccessKeyID, AWSSecretAccessKey, AWSRegion, AWSBucket string
+	// S3BorrarLocal (S3_BORRAR_LOCAL=1): tras subir un archivo del candidato a S3 y guardar su clave en la base, se borra
+	// la copia de descargas/ (que queda como caché y se vuelve a bajar al leerla). Por defecto NO se borra: sin el 1
+	// explícito el disco conserva todo, aunque haya bucket.
+	S3BorrarLocal bool
 }
 
 // entero lee un entero de una variable de entorno; si falta o no está en [min, max] usa porDefecto.
@@ -115,6 +204,127 @@ func booleano(nombre string, porDefecto bool) bool {
 	return porDefecto
 }
 
+// computrabajoDesactivado interpreta RRHH_COMPUTRABAJO_ACTIVO. Sin valor queda activo; un valor que no se
+// reconoce lo apaga, para que un error de escritura no termine abriendo el portal.
+func computrabajoDesactivado(valor string) bool {
+	switch strings.ToLower(strings.TrimSpace(valor)) {
+	case "", "1", "true", "si", "sí":
+		return false
+	case "0", "false", "no":
+	default:
+		log.Printf("[!] RRHH_COMPUTRABAJO_ACTIVO=%q no se reconoce (use true o false): Computrabajo queda desactivado", valor)
+	}
+	return true
+}
+
+// lista parte una variable separada por comas y descarta los elementos vacíos.
+func lista(valor string) []string {
+	var res []string
+	for _, p := range strings.Split(valor, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			res = append(res, p)
+		}
+	}
+	return res
+}
+
+var (
+	horariosPorDefecto = []string{"08:00", "12:00", "17:00"}
+	diasPorDefecto     = []time.Weekday{time.Monday, time.Tuesday, time.Wednesday, time.Thursday, time.Friday}
+)
+
+// horariosVentanas interpreta RRHH_VENTANAS_COMPUTRABAJO ("HH:MM,HH:MM"). Un valor mal escrito no abre el portal
+// a horas no acordadas: se vuelve a los horarios por defecto.
+func horariosVentanas(valor string) []string {
+	var res []string
+	for _, h := range lista(valor) {
+		t, err := time.Parse("15:04", h)
+		if err != nil {
+			log.Printf("[!] RRHH_VENTANAS_COMPUTRABAJO=%q no se reconoce (use HH:MM separadas por coma): se usan %v", valor, horariosPorDefecto)
+			return slices.Clone(horariosPorDefecto)
+		}
+		if h = t.Format("15:04"); !slices.Contains(res, h) {
+			res = append(res, h)
+		}
+	}
+	if len(res) == 0 {
+		return slices.Clone(horariosPorDefecto)
+	}
+	slices.Sort(res)
+	return res
+}
+
+// diasVentanas interpreta RRHH_VENTANAS_DIAS (0=domingo..6=sábado); si no se reconoce, lunes a viernes.
+func diasVentanas(valor string) []time.Weekday {
+	var res []time.Weekday
+	for _, d := range lista(valor) {
+		n, err := strconv.Atoi(d)
+		if err != nil || n < 0 || n > 6 {
+			log.Printf("[!] RRHH_VENTANAS_DIAS=%q no se reconoce (use números de 0=domingo a 6=sábado): se usa lunes a viernes", valor)
+			return slices.Clone(diasPorDefecto)
+		}
+		if !slices.Contains(res, time.Weekday(n)) {
+			res = append(res, time.Weekday(n))
+		}
+	}
+	if len(res) == 0 {
+		return slices.Clone(diasPorDefecto)
+	}
+	slices.Sort(res)
+	return res
+}
+
+// rangoPausa lee un par MIN/MAX en milisegundos; si el maximo queda por debajo del minimo, se iguala a él.
+func rangoPausa(prefijo string, minDefecto, maxDefecto int) RangoPausa {
+	const tope = 10 * 60 * 1000
+	minimo := entero(prefijo+"_MIN_MS", minDefecto, 0, tope)
+	maximo := max(entero(prefijo+"_MAX_MS", maxDefecto, 0, tope), minimo)
+	return RangoPausa{Min: time.Duration(minimo) * time.Millisecond, Max: time.Duration(maximo) * time.Millisecond}
+}
+
+func booleanoDefecto(clave string, defecto bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(clave)))
+	switch v {
+	case "":
+		return defecto
+	case "false", "0", "no", "off":
+		return false
+	case "true", "1", "si", "sí", "on":
+		return true
+	default:
+		return defecto
+	}
+}
+
+func ventanasComputrabajo() VentanasComputrabajo {
+	zona := strings.TrimSpace(os.Getenv("RRHH_ZONA_HORARIA"))
+	if zona == "" {
+		zona = "America/Bogota"
+	}
+	return VentanasComputrabajo{
+		Horarios:    horariosVentanas(os.Getenv("RRHH_VENTANAS_COMPUTRABAJO")),
+		Dias:        diasVentanas(os.Getenv("RRHH_VENTANAS_DIAS")),
+		ZonaHoraria: zona,
+		// Tope 239: estrictamente menos de 4 h.
+		TimeoutCorrida: time.Duration(entero("RRHH_CT_TIMEOUT_CORRIDA_MIN", 210, 1, 239)) * time.Minute,
+		PermiteManual:  booleanoDefecto("RRHH_CT_PERMITE_MANUAL", true),
+	}
+}
+
+func ritmoComputrabajo() RitmoComputrabajo {
+	return RitmoComputrabajo{
+		PausaPagina:     rangoPausa("RRHH_CT_PAUSA_PAGINA", 2000, 4500),
+		PausaFicha:      rangoPausa("RRHH_CT_PAUSA_FICHA", 3000, 6500),
+		PausaVacante:    rangoPausa("RRHH_CT_PAUSA_VACANTE", 6000, 12000),
+		PausaCarga:      rangoPausa("RRHH_CT_PAUSA_CARGA", 900, 2200),
+		UmbralConocidos: entero("RRHH_CT_UMBRAL_CONOCIDOS", 15, 1, 1000),
+		CategoriasCF:    lista(os.Getenv("RRHH_CT_CATEGORIAS_CF")),
+		// Mínimo 1 min: el enfriamiento no se puede apagar desde el .env.
+		Enfriamiento:      time.Duration(entero("RRHH_CT_ENFRIAMIENTO_MIN", 30, 1, 1440)) * time.Minute,
+		PausaCambioCuenta: time.Duration(entero("RRHH_CT_PAUSA_CAMBIO_CUENTA_SEG", 180, 0, 3600)) * time.Second,
+	}
+}
+
 // MySQLActivo indica si hay una base de datos configurada.
 func (c *Configuracion) MySQLActivo() bool {
 	return strings.TrimSpace(c.MySQLHost) != ""
@@ -143,6 +353,10 @@ func Cargar() (*Configuracion, error) {
 		UsuarioComputrabajo: os.Getenv("COMPUTRABAJO_USUARIO"),
 		ClaveComputrabajo:   os.Getenv("COMPUTRABAJO_CONTRASENA"),
 
+		ComputrabajoDesactivado: computrabajoDesactivado(os.Getenv("RRHH_COMPUTRABAJO_ACTIVO")),
+		Ventanas:                ventanasComputrabajo(),
+		RitmoCT:                 ritmoComputrabajo(),
+
 		URLProcuraduria: "https://apps.procuraduria.gov.co/webcert/inicio.aspx?tpo=1",
 		URLSarlaftONU:   "https://scsanctions.un.org/consolidated-sp/",
 		URLOfac:         "https://sanctionssearch.ofac.treas.gov/Default.aspx",
@@ -159,6 +373,10 @@ func Cargar() (*Configuracion, error) {
 		DirectorioDescargas:   dirDescargas,
 		DirectorioPerfilCP:    filepath.Join(dirRaiz, "perfil_computrabajo"),
 		DirectorioPerfilAdres: filepath.Join(dirRaiz, "perfil_adres"),
+		DirectorioPerfilSima:  filepath.Join(dirRaiz, "perfil_sima"),
+		SimaUsuario:           strings.TrimSpace(os.Getenv("SIMA_USUARIO")),
+		SimaClave:             os.Getenv("SIMA_CLAVE"),
+		RutaLibreOffice:       strings.TrimSpace(os.Getenv("RRHH_SOFFICE")),
 
 		ArchivoSarlaftONU: filepath.Join(dirDescargas, "sarlaft_onu.html"),
 
@@ -168,6 +386,12 @@ func Cargar() (*Configuracion, error) {
 		SMTPClave:               os.Getenv("SMTP_CLAVE"),
 		SMTPRemitente:           strings.TrimSpace(os.Getenv("SMTP_REMITENTE")),
 		URLPlataformaValidacion: urlPlataforma(),
+		ExamenesHost:            strings.TrimSpace(os.Getenv("CORREO_EXAMANES_MEDICOS_SMTP_HOST")),
+		ExamenesPuerto:          strings.TrimSpace(os.Getenv("CORREO_EXAMANES_MEDICOS_SMTP_PORT")),
+		ExamenesUsuario:         strings.TrimSpace(os.Getenv("CORREO_EXAMANES_MEDICOS_SMTP_USER")),
+		ExamenesClave:           os.Getenv("CORREO_EXAMANES_MEDICOS_SMTP_PASSWORD"),
+		ExamenesDestinatario:    strings.TrimSpace(os.Getenv("CORREO_EXAMANES_MEDICOS_SMTP_RECIPIENT")),
+		SIES24Destinatario:      strings.TrimSpace(os.Getenv("CORREO_SIES24_SMTP_RECIPIENT")),
 		WhatsAppURL:             strings.TrimSpace(os.Getenv("WHATSAPP_API_URL")),
 		WhatsAppToken:           strings.TrimSpace(os.Getenv("ACCESS_TOKEN_WHATSAPP")),
 		WhatsAppPlantilla: func() string {
@@ -207,11 +431,26 @@ func Cargar() (*Configuracion, error) {
 		AdministremosToken:     strings.TrimSpace(os.Getenv("ADMINISTREMOS_TOKEN")),
 		AdministremosIDEmpresa: entero("ADMINISTREMOS_ID_EMPRESA", 1, 1, 1_000_000),
 
-		APIKeyIA:    strings.TrimSpace(os.Getenv("APIKEY_IA")),
-		ProveedorIA: strings.ToLower(strings.TrimSpace(os.Getenv("IA_PROVEEDOR"))),
+		APIKeyIA:       strings.TrimSpace(os.Getenv("APIKEY_IA")),
+		ProveedorIA:    strings.ToLower(strings.TrimSpace(os.Getenv("IA_PROVEEDOR"))),
+		OllamaURL:      strings.TrimRight(strings.TrimSpace(os.Getenv("OLLAMA_URL")), "/"),
+		OllamaContexto: entero("OLLAMA_CONTEXTO", 16384, 2048, 131072),
+		ModeloRapidoIA: func() string {
+			if m := strings.TrimSpace(os.Getenv("IA_MODEL_RAPIDO")); m != "" {
+				return m
+			}
+			if strings.EqualFold(strings.TrimSpace(os.Getenv("IA_PROVEEDOR")), "ollama") {
+				return "deepseek-r1:1.5b"
+			}
+			return ""
+		}(),
+		OllamaTimeoutSeg: entero("OLLAMA_TIMEOUT_SEG", 900, 30, 3600),
 		ModeloIA: func() string {
 			if m := strings.TrimSpace(os.Getenv("IA_MODEL")); m != "" {
 				return m
+			}
+			if strings.EqualFold(strings.TrimSpace(os.Getenv("IA_PROVEEDOR")), "ollama") {
+				return "gemma2:2b"
 			}
 			return "gemini-2.5-flash-lite"
 		}(),
@@ -228,6 +467,24 @@ func Cargar() (*Configuracion, error) {
 				return v
 			}
 			return "sao6-politica-datos-v1"
+		}(),
+
+		WhatsAppVerifyToken:          strings.TrimSpace(os.Getenv("WHATSAPP_VERIFY_TOKEN")),
+		WhatsAppAppSecret:            strings.TrimSpace(os.Getenv("WHATSAPP_APP_SECRET")),
+		WhatsAppBusinessAccountID:    strings.TrimSpace(os.Getenv("WHATSAPP_BUSINESS_ACCOUNT_ID")),
+		NotificacionExamenesAPersona: strings.TrimSpace(os.Getenv("NOTIFICACION_EXAMENES_ENVIAR_A_PERSONA")) == "1",
+		AWSAccessKeyID:               strings.TrimSpace(os.Getenv("AWS_ACCESS_KEY_ID")),
+		AWSSecretAccessKey:           strings.TrimSpace(os.Getenv("AWS_SECRET_ACCESS_KEY")),
+		AWSRegion:                    strings.TrimSpace(os.Getenv("AWS_REGION")),
+		AWSBucket:                    strings.TrimSpace(os.Getenv("AWS_BUCKET")),
+		S3BorrarLocal:                booleano("S3_BORRAR_LOCAL", false),
+		CitacionAutomatica:           booleano("RRHH_CITACION_AUTOMATICA", false),
+		CitacionDestinoPrueba:        strings.TrimSpace(os.Getenv("RRHH_CITACION_DESTINO_PRUEBA")),
+		CitacionSalario: func() string {
+			if s := strings.TrimSpace(os.Getenv("RRHH_CITACION_SALARIO")); s != "" {
+				return s
+			}
+			return "$2.100.000"
 		}(),
 
 		EPSAutorizadas: []string{
@@ -306,6 +563,10 @@ func (c *Configuracion) AdministremosActivo() bool {
 }
 
 // ValidarCredenciales verifica que las credenciales obligatorias de Computrabajo existan.
+// Con Computrabajo desactivado es siempre falso: así no arranca ningún recorrido ni inicio de sesión.
 func (c *Configuracion) ValidarCredenciales() bool {
+	if c.ComputrabajoDesactivado {
+		return false
+	}
 	return strings.TrimSpace(c.UsuarioComputrabajo) != "" && strings.TrimSpace(c.ClaveComputrabajo) != ""
 }

@@ -66,17 +66,18 @@ func (a *AgenteCorreo) HojasParaAnalizar() ([]modelos.HojaVidaCorreo, error) {
 	return salida, nil
 }
 
-// nombreDe elige cómo llamar a la persona en el flujo.
+// nombreDe elige cómo llamar a la persona en el flujo: el de su hoja de vida. Nunca el de la cuenta de correo
+// desde la que escribió (ni lo que va antes de la @): no tiene por qué ser el suyo.
 func nombreDe(h modelos.HojaVidaCorreo) string {
-	for _, n := range []string{h.Nombre, h.NombreRemitente} {
-		if strings.TrimSpace(n) != "" {
-			return strings.TrimSpace(n)
+	nombre := strings.TrimSpace(h.Nombre)
+	// Las hojas guardadas antes tomaban el nombre del remitente: si no es más que eso, se busca el de verdad en el texto.
+	if nombre == "" || (h.NombreRemitente != "" && nombre == strings.TrimSpace(h.NombreRemitente)) {
+		if n := nombreEnCV(h.TextoCV); n != "" {
+			return n
 		}
+		return "Sin nombre"
 	}
-	if i := strings.IndexByte(h.Remitente, '@'); i > 0 {
-		return h.Remitente[:i]
-	}
-	return "Sin nombre"
+	return nombre
 }
 
 // ObtenerCandidatosStream entrega cada hoja de vida a analizar. No usa la URL: la vacante virtual

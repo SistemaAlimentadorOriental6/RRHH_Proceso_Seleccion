@@ -68,7 +68,7 @@ func NuevoMotorOrquestador(cfg *configuracion.Configuracion, opts OpcionesEjecuc
 		computrabajo: agentes.NuevoAgenteComputrabajo(cfg),
 		clasificador: agentes.NuevoAgenteClasificador(cfg),
 
-		semComputrabajo: make(chan struct{}, 3),
+		semComputrabajo: make(chan struct{}, 1),
 		semCandidatos:   make(chan struct{}, opts.Concurrencia),
 		semProcuraduria: make(chan struct{}, min(opts.Concurrencia, 3)),
 		semSimit:        make(chan struct{}, min(opts.Concurrencia, 3)),

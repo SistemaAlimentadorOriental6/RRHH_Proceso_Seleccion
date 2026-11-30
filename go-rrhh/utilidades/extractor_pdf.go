@@ -18,6 +18,7 @@ import (
 
 // ExtraerTextoPDF extrae el contenido textual de una hoja de vida en PDF.
 func ExtraerTextoPDF(rutaPDF string) (string, error) {
+	Materializar(rutaPDF)
 	if _, err := os.Stat(rutaPDF); os.IsNotExist(err) {
 		return "", fmt.Errorf("archivo PDF no encontrado: %s", rutaPDF)
 	}
@@ -277,7 +278,7 @@ func AnalizarExperienciaCV(textoCV string) SintesisTecnica {
 		}
 	}
 
-	s.Trabajos = TrabajosDeCV(textoCV)
+	s.Trabajos = TrabajosHojaDeVida(textoCV)
 	for _, t := range s.Trabajos {
 		if EsCargoDeConduccion(t.Cargo) {
 			s.ExperienciaConduccion = true

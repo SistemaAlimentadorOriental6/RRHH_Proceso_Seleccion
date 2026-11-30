@@ -28,9 +28,27 @@ type Pausas interface {
 	RegistrarReanudacion(ctx context.Context, c *modelos.Candidato, resultado string) error
 }
 
-// textoHojaDeVida junta el texto de la ficha con el de la hoja de vida y el perfil impreso, de
-// donde se sacan el correo, el celular y, si hace falta, la cédula.
+// textoHojaDeVida junta el texto de la ficha con el de la hoja de vida y el perfil impreso (lo que lee la
+// IA). Las referencias se quitan de cada documento antes de unirlos: quitarlas del texto ya unido se
+// llevaría lo que venga después, del documento siguiente.
 func textoHojaDeVida(c *modelos.Candidato) string {
+	partes := documentosHojaDeVida(c, true)
+	for i := range partes {
+		partes[i] = utilidades.QuitarReferencias(partes[i])
+	}
+	return strings.Join(partes, "\n")
+}
+
+// contactoPropio es el correo y el celular que se pueden guardar sin revisión humana (ver
+// utilidades.ExtraerContactoPropio).
+func contactoPropio(c *modelos.Candidato, cedula string, materializar bool) utilidades.ContactoCV {
+	return utilidades.ExtraerContactoPropio(documentosHojaDeVida(c, materializar), cedula)
+}
+
+// documentosHojaDeVida devuelve, por separado, el texto de la ficha y el de cada archivo de la hoja de vida
+// (sin repetir uno que ya esté). Con materializar en falso solo se leen los archivos que están en disco: no
+// se vuelve a bajar de S3 lo que el guardado acaba de subir y borrar.
+func documentosHojaDeVida(c *modelos.Candidato, materializar bool) []string {
 	partes := []string{c.TextoPerfil}
 	vistas := map[string]bool{}
 	for _, ruta := range []string{c.RutaCVOriginal, c.RutaPDF, c.RutaPerfilPDF} {
@@ -38,6 +56,11 @@ func textoHojaDeVida(c *modelos.Candidato) string {
 			continue
 		}
 		vistas[ruta] = true
+		if !materializar {
+			if _, err := os.Stat(ruta); err != nil {
+				continue
+			}
+		}
 		var texto string
 		var err error
 		switch strings.ToLower(filepath.Ext(ruta)) {
@@ -50,7 +73,7 @@ func textoHojaDeVida(c *modelos.Candidato) string {
 			partes = append(partes, texto)
 		}
 	}
-	return strings.Join(partes, "\n")
+	return partes
 }
 
 // yaIncluido dice si `texto` ya contiene el comienzo de `otro` (sin contar espacios): las hojas de vida del
@@ -73,7 +96,7 @@ func (a *Analizador) cedulaDePostulacionPrevia(c *modelos.Candidato) string {
 		c.IntentosCedula = append(c.IntentosCedula, modelos.IntentoCedula{Metodo: "postulacion_previa", Hallada: hallada != ""})
 	}()
 
-	correo := utilidades.ExtraerContacto(textoHojaDeVida(c), "").Correo
+	correo := contactoPropio(c, "", true).Correo // con el correo de otro se heredaría una cédula ajena
 	if correo == "" {
 		return ""
 	}
@@ -92,7 +115,7 @@ func (a *Analizador) cedulaDePostulacionPrevia(c *modelos.Candidato) string {
 // un error: queda "pendiente", con el motivo y los métodos que se probaron, y no se vuelve a leer
 // de Computrabajo en los análisis siguientes. Si hay a quién escribirle se crea la solicitud.
 func (a *Analizador) pausarPorDatos(c *modelos.Candidato, carpetaOferta string, acum *acumuladorResultados) {
-	contacto := utilidades.ExtraerContacto(textoHojaDeVida(c), "")
+	contacto := contactoPropio(c, "", true)
 	motivo := "Verificación pendiente: cédula no encontrada; se le pedirá al candidato que complete sus datos"
 	c.EstadoProceso = modelos.EstadoEsperandoDatos
 	if contacto.Correo == "" && contacto.Telefono == "" {
@@ -137,15 +160,22 @@ func (a *Analizador) identidadEnRevision(c *modelos.Candidato, carpetaOferta str
 	if hayTitular {
 		motivo = "Verificación pendiente: el titular de la cédula declarada no coincide con el nombre del perfil; revisar"
 	}
+	// La cédula no se confirmó: no puede quedar bloqueada para su verdadero titular.
+	a.liberarCedula(c)
 	c.EstadoProceso = modelos.EstadoIdentidadEnRevision
 	c.ErrorProceso = ""
 	a.cerrarSinAptitud(c, carpetaOferta, acum, hechas, []string{motivo}, true)
 }
 
-// Reanudar continúa el análisis de un candidato que estaba en pausa y ya entregó su cédula. Retoma
-// justo después de la lectura del perfil y del género (ya hechos): consulta ADRES, RUNT y SIMIT,
-// comprueba la identidad y guarda la evaluación. No vuelve a abrir Computrabajo.
+// Reanudar continúa el análisis de un candidato que estaba en pausa y ya entregó su cédula,
+// verificando la identidad con ADRES antes de aceptar el resultado.
 func (a *Analizador) Reanudar(ctx context.Context, oferta modelos.OfertaLaboral, c *modelos.Candidato) error {
+	return a.ReanudarConIdentidad(ctx, oferta, c, true)
+}
+
+// ReanudarConIdentidad retoma el análisis desde la cédula; verificarIdentidad debe ser true cuando
+// la cédula proviene del formulario del candidato y false en reanálisis de descartados (OrigenReanalisis).
+func (a *Analizador) ReanudarConIdentidad(ctx context.Context, oferta modelos.OfertaLaboral, c *modelos.Candidato, verificarIdentidad bool) error {
 	if a.val.Runt == nil || a.val.Simit == nil || a.val.Adres == nil {
 		return errors.New("faltan las consultas RUNT, SIMIT y ADRES: son las que definen la idoneidad")
 	}
@@ -158,11 +188,30 @@ func (a *Analizador) Reanudar(ctx context.Context, oferta modelos.OfertaLaboral,
 		return err
 	}
 
-	carpetaOferta := filepath.Join(a.cfg.DirectorioDescargas, agentes.LimpiarNombre(oferta.Titulo))
+	baseDescargas := os.TempDir()
+	if a.cfg != nil && a.cfg.DirectorioDescargas != "" {
+		baseDescargas = a.cfg.DirectorioDescargas
+	}
+	carpetaOferta := filepath.Join(baseDescargas, agentes.LimpiarNombre(oferta.Titulo))
 	c.CarpetaCandidato = carpetaDe(c, carpetaOferta)
 	_ = os.MkdirAll(c.CarpetaCandidato, 0o755)
 
-	c.EstadoProceso, c.ErrorProceso, c.IntentosCedula = "", "", nil
+	omision, err := a.reservarCedula(ctx, c)
+	if err != nil {
+		return fmt.Errorf("no se pudo comprobar el historial de la cédula: %w", err)
+	}
+	if omision != nil {
+		if omision.Propia {
+			return ErrPersonaYaValidada
+		}
+		if omision.Motivo == modelos.OmisionValidacionEnCurso {
+			return errors.New("la cédula se está validando en otra entrada; se reintenta más tarde")
+		}
+		a.omitir(c, omision, carpetaOferta, &acumuladorResultados{})
+		return a.registrarReanudacion(c)
+	}
+
+	c.EstadoProceso, c.ErrorProceso, c.TipoErrorProceso, c.IntentosCedula = "", "", "", nil
 	c.Genero, _ = a.determinarGenero(ctx, c)
 
 	// El resultado se guarda en la base; no hay candidatos.json de la vacante que reescribir. Un descartado al
@@ -170,12 +219,16 @@ func (a *Analizador) Reanudar(ctx context.Context, oferta modelos.OfertaLaboral,
 	if !c.Reglas.AceptaGenero(c.Genero) {
 		a.descartar(c, carpetaOferta, &acumuladorResultados{}, nil, agentes.MotivoGenero(c.Genero, c.Reglas))
 	} else {
-		a.continuarDesdeCedula(ctx, c, carpetaOferta, &acumuladorResultados{}, true)
+		a.continuarDesdeCedula(ctx, c, carpetaOferta, &acumuladorResultados{}, verificarIdentidad)
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 
+	return a.registrarReanudacion(c)
+}
+
+func (a *Analizador) registrarReanudacion(c *modelos.Candidato) error {
 	if pausas, ok := a.persistencia.(Pausas); ok {
 		ctxBase, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
@@ -189,6 +242,8 @@ func (a *Analizador) Reanudar(ctx context.Context, oferta modelos.OfertaLaboral,
 // resultadoDe resume cómo quedó el candidato después de una reanudación.
 func resultadoDe(c *modelos.Candidato) string {
 	switch {
+	case c.Omision != nil:
+		return "omitido"
 	case c.EstadoProceso == modelos.EstadoIdentidadEnRevision:
 		return "identidad_en_revision"
 	case c.EvaluacionIdoneidad != nil && c.EvaluacionIdoneidad.VerificacionPendiente:

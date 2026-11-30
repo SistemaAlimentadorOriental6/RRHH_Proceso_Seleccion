@@ -44,6 +44,9 @@ func (c *ControladorRRHH) iniciarSegundoPlano() {
 	if c.cfg.SolicitudAutomatica && c.cfg.SolicitudSoloPrueba {
 		log.Printf("[!] RRHH_SOLICITUD_AUTOMATICA está activa pero RRHH_SOLICITUD_SOLO_PRUEBA también: solo se escribe solo a las personas de prueba")
 	}
+	if c.cfg.CitacionAutomatica && c.cfg.WhatsAppURL == "" {
+		log.Printf("[!] RRHH_CITACION_AUTOMATICA está activa pero falta WHATSAPP_API_URL: no se puede enviar ninguna invitación")
+	}
 	go c.bucleSegundoPlano()
 }
 
@@ -92,6 +95,11 @@ func (c *ControladorRRHH) cicloSegundoPlano(trabajador string) {
 		c.enviarSolicitudesPendientes()
 	}
 
+	// Citaciones: crea las que faltan (si está activa la automática) y entrega las invitaciones a n8n.
+	if c.hayCitaciones() {
+		c.procesarCitaciones()
+	}
+
 	for c.base.Err() == nil {
 		if !c.reanudarUna(trabajador) {
 			return
@@ -128,14 +136,14 @@ func (c *ControladorRRHH) enviarSolicitudesPendientes() {
 // reanudarUna reserva y procesa una reanudación. Devuelve falso cuando no hay más que hacer por ahora
 // (no hay pendientes o el navegador está ocupado con otro análisis).
 func (c *ControladorRRHH) reanudarUna(trabajador string) bool {
-	// Los análisis de vacantes y las reanudaciones comparten navegadores (ADRES atiende una consulta
-	// por vez): si hay un análisis en curso, la reanudación espera al siguiente ciclo.
+	// Los análisis y las reanudaciones comparten los validadores (ADRES atiende una consulta por vez) y el
+	// renderizador: si están ocupados, la reanudación espera al siguiente ciclo. No depende de Computrabajo.
 	select {
-	case c.semCT <- struct{}{}:
+	case c.semValidadores <- struct{}{}:
 	default:
 		return false
 	}
-	defer func() { <-c.semCT }()
+	defer func() { <-c.semValidadores }()
 
 	t, err := c.trabajos.ReclamarReanudacion(c.base, trabajador, leaseReanudacion)
 	if err != nil {
@@ -194,5 +202,10 @@ func (c *ControladorRRHH) ejecutarReanudacion(t *almacen.TrabajoReanudacion) (fa
 	opts := orquestador.OpcionesAnalisis{Concurrencia: 1, Antecedentes: true, Sarlaft: true, Ofac: true}
 	analizador := c.fabricaAnalizador(nil, opts, reporteroReanudacion{d: c.cambios, postulacionID: t.PostulacionID})
 	defer analizador.Cerrar()
-	return analizador.Reanudar(ctx, oferta, candidato)
+	err = analizador.ReanudarConIdentidad(ctx, oferta, candidato, t.Origen != almacen.OrigenReanalisis)
+	if errors.Is(err, orquestador.ErrPersonaYaValidada) {
+		log.Printf("[=] Reanudación de %s descartada: %v", candidato.Nombre, err)
+		return nil // reintentar no cambia nada
+	}
+	return err
 }

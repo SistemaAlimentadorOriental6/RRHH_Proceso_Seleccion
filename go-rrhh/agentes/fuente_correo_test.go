@@ -18,7 +18,7 @@ func TestFuenteCorreo(t *testing.T) {
 	t0 := time.Date(2026, 10, 20, 8, 0, 0, 0, time.UTC)
 	hojas := []modelos.HojaVidaCorreo{
 		{UID: 2, MessageID: "<b@x>", Fecha: t0.Add(time.Hour), Nombre: "Carlos Ruiz", Cedula: "1037123456", Correo: "c@x.com", Telefono: "3145515276", TextoCV: "Conductor categoría C2", InteresConductor: ConductorSi},
-		{UID: 1, MessageID: "<a@x>", Fecha: t0, NombreRemitente: "Ana Gómez", Correo: "a@x.com", InteresConductor: ConductorDudoso},
+		{UID: 1, MessageID: "<a@x>", Fecha: t0, Nombre: "Ana Gómez", NombreRemitente: "Cuenta Familiar", Correo: "a@x.com", InteresConductor: ConductorDudoso},
 		{UID: 3, MessageID: "<c@x>", Fecha: t0.Add(2 * time.Hour), Nombre: "Pedro Soto", InteresConductor: ConductorNo},
 	}
 	if err := utilidades.EscribirJSONAtomico(filepath.Join(cfg.DirectorioDescargas, "correo", "hojas_de_vida.json"), hojas, false); err != nil {

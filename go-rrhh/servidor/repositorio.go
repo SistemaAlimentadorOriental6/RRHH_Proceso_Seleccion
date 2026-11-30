@@ -144,8 +144,8 @@ func (r *RepositorioDisco) ListarOfertas() ([]ResumenOferta, error) {
 		return nil, fmt.Errorf("error leyendo directorio de descargas: %w", err)
 	}
 
-	_, errRanking := os.Stat(filepath.Join(r.directorioDescargas, carpetaAptos, archivoRanking))
-	tieneRanking := errRanking == nil
+	tieneRanking, errRanking := r.TieneRankingIA()
+	tieneRanking = errRanking == nil && tieneRanking
 
 	ofertas := make([]ResumenOferta, 0, len(entradas))
 	for _, e := range entradas {
@@ -247,11 +247,23 @@ func (r *RepositorioDisco) ObtenerCandidatosOferta(idOferta string, filtro strin
 	}
 	filtrados := make([]modelos.Candidato, 0, len(todos))
 	for _, c := range todos {
-		if (soloAptos && c.EsApto) || (soloNoAptos && !c.EsApto) {
+		if (soloAptos && c.EsApto) || (soloNoAptos && !c.EsApto && c.Omision == nil) {
 			filtrados = append(filtrados, c)
 		}
 	}
 	return filtrados, nil
+}
+
+// TieneRankingIA informa si existe un ranking de IA generado en disco.
+func (r *RepositorioDisco) TieneRankingIA() (bool, error) {
+	_, err := os.Stat(filepath.Join(r.directorioDescargas, carpetaAptos, archivoRanking))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // ObtenerRankingIA recupera el ranking calificado de candidatos aptos. Si todavía no se ha
