@@ -305,12 +305,12 @@ func TestElLogDePeticionesNoLlevaElToken(t *testing.T) {
 func TestFormularioPublicoPuedeLlamarDesdeOtroOrigen(t *testing.T) {
 	_, _, h := montarPaginaPublica(t)
 	req := httptest.NewRequest("OPTIONS", "/api/validar-datos/"+tokenPrueba, nil)
-	req.Header.Set("Origin", "http://localhost:5173")
+	req.Header.Set("Origin", "https://proceso-seleccion.sao6.com.co")
 	req.Header.Set("Access-Control-Request-Method", "POST")
 	req.Header.Set("Access-Control-Request-Headers", "content-type")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
-	if rr.Code != http.StatusNoContent || rr.Header().Get("Access-Control-Allow-Origin") != "http://localhost:5173" ||
+	if rr.Code != http.StatusNoContent || rr.Header().Get("Access-Control-Allow-Origin") != "https://proceso-seleccion.sao6.com.co" ||
 		!strings.Contains(rr.Header().Get("Access-Control-Allow-Methods"), "POST") ||
 		!strings.Contains(rr.Header().Get("Access-Control-Allow-Headers"), "Content-Type") {
 		t.Errorf("preflight: %d %v", rr.Code, rr.Header())

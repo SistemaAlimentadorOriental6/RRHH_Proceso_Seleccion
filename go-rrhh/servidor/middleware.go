@@ -20,6 +20,7 @@ var origenesPorDefecto = []string{
 	"http://localhost:8080", "http://127.0.0.1:8080",
 	"http://192.168.90.25:3001", "http://192.168.90.25:3002",
 	"http://localhost:3001", "http://localhost:3002",
+	"https://proceso-seleccion.sao6.com.co", "https://*.sao6.com.co",
 }
 
 func origenesPermitidos() map[string]struct{} {
