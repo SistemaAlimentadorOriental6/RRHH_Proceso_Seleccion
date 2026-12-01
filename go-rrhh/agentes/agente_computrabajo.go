@@ -147,7 +147,17 @@ func (a *AgenteComputrabajo) navegar(ses context.Context, u string) (err error) 
 		return err
 	}
 	if resp != nil {
-		if err := a.cortacircuitos.EvaluarRespuestaHTTP(int(resp.Status), cabecerasHTTP(resp.Headers)); err != nil {
+		cab := cabecerasHTTP(resp.Headers)
+		if resp.Status == http.StatusForbidden || resp.Status == http.StatusTooManyRequests {
+			perfil := ""
+			if a.cfg != nil {
+				perfil = filepath.Base(a.cfg.DirectorioPerfilCP)
+			}
+			fmt.Printf("[!] Computrabajo (%s): HTTP %d en %s (headless=%t, server=%q, cf-ray=%q, cf-mitigated=%q, content-type=%q, retry-after=%q)\n",
+				perfil, resp.Status, u, sinPantallaGrafica(),
+				cab.Get("Server"), cab.Get("Cf-Ray"), cab.Get("Cf-Mitigated"), cab.Get("Content-Type"), cab.Get("Retry-After"))
+		}
+		if err := a.cortacircuitos.EvaluarRespuestaHTTP(int(resp.Status), cab); err != nil {
 			return permanente(err)
 		}
 	}
@@ -250,7 +260,17 @@ func (a *AgenteComputrabajo) crearSesionLocked() {
 
 // lanzarChromeLocked abre el allocator y el navegador con el perfil persistente. Requiere a.mu tomado.
 func (a *AgenteComputrabajo) lanzarChromeLocked() error {
-	opts := opcionesChromeNativas(true, chromedp.UserDataDir(a.cfg.DirectorioPerfilCP))
+	sinPantalla := sinPantallaGrafica()
+	extra := []chromedp.ExecAllocatorOption{chromedp.UserDataDir(a.cfg.DirectorioPerfilCP)}
+	if !sinPantalla && !chromeVisible() {
+		// Ventana real fuera de pantalla (como ADRES) cuando hay servidor gráfico o escritorio disponible.
+		extra = append(extra, chromedp.Flag("window-position", "-2000,-2000"))
+	}
+	if sinPantalla {
+		fmt.Printf("[!] Computrabajo (%s): Linux sin DISPLAY; Chrome arranca en headless (el portal suele responder HTTP 403 en headless; ejecute con xvfb-run).\n",
+			filepath.Base(a.cfg.DirectorioPerfilCP))
+	}
+	opts := opcionesChromeNativas(sinPantalla, extra...)
 	a.allocCtx, a.cancelAlloc = chromedp.NewExecAllocator(context.Background(), opts...)
 	a.sesionCtx, a.cancelSes = chromedp.NewContext(a.allocCtx, chromedp.WithErrorf(func(string, ...interface{}) {}))
 	// Arrancar el navegador ya: las pestañas que cuelgan de una sesión sin navegador lanzan cada una

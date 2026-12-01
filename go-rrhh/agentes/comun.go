@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -34,6 +35,20 @@ func chromeVisible() bool {
 	return strings.EqualFold(strings.TrimSpace(os.Getenv("RRHH_CHROME_VISIBLE")), "true")
 }
 
+// sinPantallaEn indica si el entorno carece de servidor gráfico (Linux sin DISPLAY).
+func sinPantallaEn(sistemaOperativo, display string) bool {
+	return sistemaOperativo == "linux" && strings.TrimSpace(display) == ""
+}
+
+func sinPantallaGrafica() bool {
+	return sinPantallaEn(runtime.GOOS, os.Getenv("DISPLAY"))
+}
+
+// modoHeadlessChrome decide si Chrome arranca sin ventana: en Linux sin DISPLAY es obligatorio.
+func modoHeadlessChrome(solicitaHeadless, visible, sinPantalla bool) bool {
+	return sinPantalla || (solicitaHeadless && !visible)
+}
+
 // opcionesChrome devuelve las opciones base de Chrome compartidas por los scrapers, con el UA fijo
 // de siempre para no cambiar el comportamiento de OFAC, SIMIT, Procuraduría, etc.
 func opcionesChrome(headless bool, extra ...chromedp.ExecAllocatorOption) []chromedp.ExecAllocatorOption {
@@ -47,7 +62,7 @@ func opcionesChromeNativas(headless bool, extra ...chromedp.ExecAllocatorOption)
 	opts := make([]chromedp.ExecAllocatorOption, 0, len(chromedp.DefaultExecAllocatorOptions)+10+len(extra))
 	opts = append(opts, chromedp.DefaultExecAllocatorOptions[:]...)
 	opts = append(opts,
-		chromedp.Flag("headless", headless && !chromeVisible()),
+		chromedp.Flag("headless", modoHeadlessChrome(headless, chromeVisible(), sinPantallaGrafica())),
 		chromedp.Flag("disable-gpu", true),
 		chromedp.Flag("no-sandbox", true),
 		chromedp.Flag("disable-dev-shm-usage", true),
