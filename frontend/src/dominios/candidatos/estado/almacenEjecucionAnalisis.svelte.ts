@@ -96,6 +96,8 @@ export class AlmacenEjecucionAnalisis {
   );
   revisando = $state(false);
   versionCambios = $state(0);
+  /** Sube cuando el servidor avisa un cambio en una cuenta de Computrabajo (o al reconectar). */
+  versionCuentas = $state(0);
   reanalisis = new SvelteSet<string>();
 
   readonly activo = $derived(
@@ -445,6 +447,7 @@ export class AlmacenEjecucionAnalisis {
       alAbrir: (reconectado) => {
         this.conexion = 'en_vivo';
         this.revisando = false;
+        this.versionCuentas++;
         if (reconectado) {
           this.versionCambios++;
           void this.candidatos.refrescarActual({ analisisActivo: this.activo });
@@ -499,8 +502,12 @@ export class AlmacenEjecucionAnalisis {
           }, PLAZO_REVISION_MS);
         }
       },
+      alCuentaPortal: () => {
+        this.versionCuentas++;
+      },
       alResyncRequerido: () => {
         this.versionCambios++;
+        this.versionCuentas++;
         void this.vacantes.aplicarActualizacionCatalogo();
         void this.candidatos.refrescarActual({ analisisActivo: this.activo });
         void this.cargarReanalisis();

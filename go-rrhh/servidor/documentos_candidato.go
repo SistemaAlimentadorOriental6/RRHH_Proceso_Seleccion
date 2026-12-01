@@ -203,7 +203,9 @@ func (c *ControladorRRHH) ManejarSubirDocumento(w http.ResponseWriter, r *http.R
 		// shortcut: el archivo se sube a S3 después de recibirlo entero; subir en paralelo mientras llega ahorraría segundos.
 		doc.ClaveAlmacen = claveDocumento(cedula, tipo, multiple, doc.ID, doc.Nombre)
 		err := subirConCupo(r.Context(), c.nube, doc.ClaveAlmacen, destino)
-		_ = os.Remove(destino) // el temporal sobra, salga bien o mal
+		if err != nil {
+			_ = os.Remove(destino)
+		}
 		if errors.Is(err, errServidorOcupado) {
 			ResponderJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "Hay muchas personas cargando documentos. Inténtalo de nuevo en un momento."})
 			return
@@ -230,6 +232,8 @@ func (c *ControladorRRHH) ManejarSubirDocumento(w http.ResponseWriter, r *http.R
 		}
 		c.borrarArchivo(r.Context(), id, viejo)
 	}
+	// Con S3, destino es un temporal y lo borra la copia al terminar; en disco es el archivo definitivo.
+	c.copiarSubidaAHistoria(r.Context(), id, tipo, destino, c.nube != nil)
 	ResponderJSON(w, http.StatusOK, doc)
 }
 

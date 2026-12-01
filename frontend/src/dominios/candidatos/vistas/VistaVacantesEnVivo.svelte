@@ -30,6 +30,8 @@
   } from "../servicios/descarteAnimado.svelte";
   import CarrilColaAnalisis from "../componentes/CarrilColaAnalisis.svelte";
   import EncabezadoVacantesVivo from "../componentes/EncabezadoVacantesVivo.svelte";
+  import EstadoCuentasPortal from "../componentes/EstadoCuentasPortal.svelte";
+  import { ID_GRUPO_OPERADOR_CONDUCTOR } from "../dominio/calculoKpis";
   import TarjetaCandidatoBase from "../componentes/TarjetaCandidatoBase.svelte";
   import TarjetaResumenVacante from "../componentes/TarjetaResumenVacante.svelte";
 
@@ -429,6 +431,17 @@
       <p>{almacenVacantes.aviso}</p>
     </div>
   {/if}
+
+  <EstadoCuentasPortal
+    version={almacenEjecucionAnalisis.versionCuentas}
+    analisisActivo={almacenEjecucionAnalisis.activo}
+    analisisCompletado={almacenEjecucionAnalisis.estado === "completado"}
+    alReanudar={() =>
+      void almacenEjecucionAnalisis.iniciarEnAlcance(ID_GRUPO_OPERADOR_CONDUCTOR, {
+        limite: LIMITE_ANALISIS,
+        forzar: false,
+      })}
+  />
 
   {#if cargandoCatalogoInicial}
     <div

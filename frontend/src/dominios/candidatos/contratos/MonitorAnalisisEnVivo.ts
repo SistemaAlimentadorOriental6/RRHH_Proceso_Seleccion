@@ -25,6 +25,8 @@ export interface ObservadoresCambiosSse {
   alReanudarCandidato?: (tipo: 'candidato.etapa' | 'candidato.completo', datos: Record<string, unknown>) => void;
   alReanudacionFallida?: (datos: { intento?: number; mensaje?: string }) => void;
   alRevision?: (datos: { estado?: string }) => void;
+  /** Cambió el estado de una cuenta de Computrabajo (captcha, enfriamiento, habilitada). */
+  alCuentaPortal?: () => void;
   alResyncRequerido?: () => void;
   alReconectar?: () => void;
 }

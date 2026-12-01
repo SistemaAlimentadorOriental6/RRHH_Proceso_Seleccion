@@ -214,6 +214,10 @@ export class ClienteAnalisisSse implements MonitorAnalisisEnVivo {
         if (d) observadores.alRevision?.(d);
       });
 
+      actual.addEventListener('cuenta_portal', () => {
+        if (!cerrado) observadores.alCuentaPortal?.();
+      });
+
       actual.addEventListener('resync_requerido', () => {
         if (!cerrado) observadores.alResyncRequerido?.();
       });

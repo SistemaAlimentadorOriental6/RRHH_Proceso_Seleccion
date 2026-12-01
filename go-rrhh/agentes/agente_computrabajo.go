@@ -68,6 +68,7 @@ type AgenteComputrabajo struct {
 	limitador       LimitadorRitmo
 	limitadorPropio bool // un limitador inyectado no se sustituye al cambiar la configuración
 	cortacircuitos  CortacircuitosPortal
+	alVerificacion  func(pendiente bool) // opcional: ver ConAvisoVerificacion
 
 	muConteos sync.Mutex
 	conteos   map[string]int // inscritos visibles en /Company/Offers, por ID de oferta
@@ -102,6 +103,13 @@ func (a *AgenteComputrabajo) ConCortacircuitos(c CortacircuitosPortal) *AgenteCo
 	if c != nil {
 		a.cortacircuitos = c
 	}
+	return a
+}
+
+// ConAvisoVerificacion registra a quién avisar cuando el portal pide la verificación manual (true) y cuando
+// deja de esperarla, resuelta o vencida (false). Debe llamarse antes de usar el agente.
+func (a *AgenteComputrabajo) ConAvisoVerificacion(f func(pendiente bool)) *AgenteComputrabajo {
+	a.alVerificacion = f
 	return a
 }
 

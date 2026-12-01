@@ -87,6 +87,8 @@ func ritmoDesdeConfiguracion(r configuracion.RitmoComputrabajo) agentes.Configur
 	rango(r.PausaCarga, &ritmo.PausaEntreCargas)
 	ritmo.UmbralConocidosConsecutivos = r.UmbralConocidos
 	ritmo.CategoriasPermitidas = r.CategoriasCF
+	ritmo.EsperaVerificacion = r.EsperaVerificacion
+	ritmo.CaptchaAutomatico = r.CaptchaAutomatico
 	return ritmo
 }
 

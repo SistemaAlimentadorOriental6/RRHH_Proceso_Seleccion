@@ -7,6 +7,7 @@
   import { backOut, cubicOut } from "svelte/easing";
   import Esqueleto from "../../../compartido/componentes/Esqueleto.svelte";
   import { pedirBlob } from "../../../compartido/servicios/clienteHttp";
+  import { pedirJson } from "../../candidatos/servicios/clienteRrhh";
   import { cargarDocumentos } from "../../seleccion/servicios/documentosCandidato";
   import { SECCIONES_DOCUMENTOS, formatearBytes, type DocumentoCargado } from "../../seleccion/modelos/documentosCandidato";
 
@@ -81,6 +82,26 @@
     }
   }
 
+  let copiando = $state(false);
+
+  async function copiarAHistoria(): Promise<void> {
+    if (copiando) return;
+    copiando = true;
+    try {
+      const r = await pedirJson<{ copiados: number; existentes: number; fallidos: number }>(
+        `/api/postulaciones/${encodeURIComponent(postulacionId)}/documentos-candidato/copiar-historia-laboral`,
+        { method: "POST" },
+      );
+      const resumen = `Copiados: ${r.copiados}. Ya estaban: ${r.existentes}.`;
+      if (r.fallidos > 0) toast.error(`${resumen} No se pudieron copiar: ${r.fallidos}.`);
+      else toast.success(resumen);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "No fue posible copiar a historia laboral");
+    } finally {
+      copiando = false;
+    }
+  }
+
   function ver(d: DocumentoCargado): void {
     if (seleccionado?.id === d.id) return;
     seleccionado = d;
@@ -106,9 +127,14 @@
           {documentos.length === 1 ? "archivo" : "archivos"} de la persona.{/if}
       </p>
     </div>
-    <button type="button" class="boton-secundario" disabled={cargando} onclick={actualizar}>
-      {cargando ? "Actualizando…" : "Actualizar"}
-    </button>
+    <div class="acciones">
+      <button type="button" class="boton-secundario" disabled={copiando || documentos.length === 0} aria-busy={copiando} onclick={copiarAHistoria}>
+        {copiando ? "Copiando…" : "Copiar a historia laboral"}
+      </button>
+      <button type="button" class="boton-secundario" disabled={cargando} onclick={actualizar}>
+        {cargando ? "Actualizando…" : "Actualizar"}
+      </button>
+    </div>
   </div>
 
   {#if cargando && documentos.length === 0}

@@ -43,6 +43,21 @@ type RitmoComputrabajo struct {
 	Enfriamiento time.Duration
 	// PausaCambioCuenta (RRHH_CT_PAUSA_CAMBIO_CUENTA_SEG, 180): espera al pasar de una cuenta a otra seguidas.
 	PausaCambioCuenta time.Duration
+	// EsperaVerificacion (RRHH_CT_VERIFICACION_ESPERA_MIN, 5): cuánto se espera a que una persona complete la
+	// casilla "No soy un robot" en la ventana de Chrome antes de detener la cuenta.
+	EsperaVerificacion time.Duration
+	// CaptchaAutomatico (RRHH_CT_CAPTCHA_AUTO, true): intenta marcar la casilla de reCAPTCHA y pulsar
+	// «Aceptar» sin ayuda humana antes de caer al flujo manual. Si Google muestra el reto de imágenes,
+	// se conserva el flujo manual de siempre.
+	CaptchaAutomatico bool
+	// ReanudacionAutomatica (RRHH_CT_REANUDACION_AUTOMATICA, true): al cumplirse el enfriamiento se relanza solo
+	// el análisis del grupo operador-conductor, como máximo ReanudacionMax (RRHH_CT_REANUDACION_MAX, 2) veces
+	// seguidas sin éxito; después la cuenta queda en requiere_atencion hasta que alguien pulse Reanudar.
+	ReanudacionAutomatica bool
+	ReanudacionMax        int
+	// AlertaCorreo (RRHH_CT_ALERTA_CORREO, opcional): a quién se le avisa por correo cuando el portal pide
+	// verificación o detiene una cuenta.
+	AlertaCorreo []string
 }
 
 // Configuracion centralizada del sistema de automatizacion RRHH en Go.
@@ -76,6 +91,10 @@ type Configuracion struct {
 	// RutaLibreOffice es el ejecutable soffice que convierte los formatos Word a PDF (RRHH_SOFFICE). Vacía: se busca
 	// en el PATH y en la carpeta habitual de Windows.
 	RutaLibreOffice string
+
+	// CarpetaHistoriaLaboral es donde se copian los documentos de cada persona (RRHH_CARPETA_HISTORIA_LABORAL).
+	// Vacía: no se copia.
+	CarpetaHistoriaLaboral string
 
 	ArchivoSarlaftONU string
 
@@ -322,6 +341,11 @@ func ritmoComputrabajo() RitmoComputrabajo {
 		// Mínimo 1 min: el enfriamiento no se puede apagar desde el .env.
 		Enfriamiento:      time.Duration(entero("RRHH_CT_ENFRIAMIENTO_MIN", 30, 1, 1440)) * time.Minute,
 		PausaCambioCuenta: time.Duration(entero("RRHH_CT_PAUSA_CAMBIO_CUENTA_SEG", 180, 0, 3600)) * time.Second,
+		EsperaVerificacion:    time.Duration(entero("RRHH_CT_VERIFICACION_ESPERA_MIN", 5, 1, 60)) * time.Minute,
+		CaptchaAutomatico:     booleanoDefecto("RRHH_CT_CAPTCHA_AUTO", true),
+		ReanudacionAutomatica: booleanoDefecto("RRHH_CT_REANUDACION_AUTOMATICA", true),
+		ReanudacionMax:        entero("RRHH_CT_REANUDACION_MAX", 2, 0, 10),
+		AlertaCorreo:          lista(os.Getenv("RRHH_CT_ALERTA_CORREO")),
 	}
 }
 
@@ -377,6 +401,8 @@ func Cargar() (*Configuracion, error) {
 		SimaUsuario:           strings.TrimSpace(os.Getenv("SIMA_USUARIO")),
 		SimaClave:             os.Getenv("SIMA_CLAVE"),
 		RutaLibreOffice:       strings.TrimSpace(os.Getenv("RRHH_SOFFICE")),
+
+		CarpetaHistoriaLaboral: strings.TrimSpace(os.Getenv("RRHH_CARPETA_HISTORIA_LABORAL")),
 
 		ArchivoSarlaftONU: filepath.Join(dirDescargas, "sarlaft_onu.html"),
 

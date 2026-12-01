@@ -45,6 +45,11 @@ type ConfiguracionRitmoComputrabajo struct {
 	// UmbralConocidosConsecutivos detiene el recorrido incremental tras K candidatos ya conocidos
 	// seguidos (listado ordenado por más reciente). 0 = desactivado.
 	UmbralConocidosConsecutivos int
+	// EsperaVerificacion es cuánto se espera a que una persona complete la verificación en la ventana (0 = 5 min).
+	EsperaVerificacion time.Duration
+	// CaptchaAutomatico intenta marcar la casilla de reCAPTCHA y pulsar «Aceptar» sin ayuda humana
+	// antes de caer al flujo manual. Si Google muestra el reto de imágenes, se conserva el flujo manual.
+	CaptchaAutomatico bool
 }
 
 // ConfiguracionRitmoPorDefecto devuelve un ritmo prudente para una cuenta empresarial.
@@ -54,6 +59,7 @@ func ConfiguracionRitmoPorDefecto() ConfiguracionRitmoComputrabajo {
 		PausaEntreFichas:   RangoPausa{Min: 3 * time.Second, Max: 6500 * time.Millisecond},
 		PausaEntreVacantes: RangoPausa{Min: 6 * time.Second, Max: 12 * time.Second},
 		PausaEntreCargas:   RangoPausa{Min: 900 * time.Millisecond, Max: 2200 * time.Millisecond},
+		CaptchaAutomatico: true,
 	}
 }
 
@@ -212,6 +218,14 @@ type CortacircuitosComputrabajo struct {
 	reintentarDespues time.Time
 	episodiosLogin    int
 	enEpisodioLogin   bool // varias pestañas expulsadas a la vez cuentan como un solo episodio
+	alAbrir           func(motivo error)
+}
+
+// ConAvisoApertura registra a quién avisar (en otra goroutine) cada vez que el cortacircuitos se abre.
+// Debe llamarse antes de usarlo.
+func (c *CortacircuitosComputrabajo) ConAvisoApertura(f func(motivo error)) *CortacircuitosComputrabajo {
+	c.alAbrir = f
+	return c
 }
 
 func NuevoCortacircuitosComputrabajo() *CortacircuitosComputrabajo {
@@ -364,6 +378,9 @@ func (c *CortacircuitosComputrabajo) EvaluarPagina(p EstadoPagina) error {
 func (c *CortacircuitosComputrabajo) abrirLocked(motivo error) error {
 	if c.motivo == nil {
 		c.motivo, c.abiertoEn = motivo, c.ahora()
+		if c.alAbrir != nil {
+			go c.alAbrir(motivo) // fuera del candado: el aviso consulta el propio cortacircuitos
+		}
 	}
 	return c.errorAbiertoLocked()
 }

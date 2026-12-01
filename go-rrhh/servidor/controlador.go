@@ -89,6 +89,9 @@ type ControladorRRHH struct {
 	esperarCT   func(ctx context.Context, d time.Duration) bool
 	// cortacircuitosCT, uno por cuenta: sobrevive a recrear Chrome y se reinicia al empezar cada ventana.
 	cortacircuitosCT []agentes.CortacircuitosPortal
+	// cuentasCT: incidente de verificación en curso de cada cuenta (estado_cuentas.go).
+	muCuentas sync.Mutex
+	cuentasCT []seguimientoCuenta
 	// politica decide cuándo se entra a Computrabajo; ejecucionProgramada la marca el planificador.
 	politica            PoliticaAccesoPortal
 	ejecucionProgramada atomic.Bool
@@ -147,6 +150,7 @@ type ControladorRRHH struct {
 	validacionSST              validacionSSTBase          // resultado de la validación SST por persona (validacion_sst.go)
 	documentos                 documentosBase             // PDF que carga cada persona (documentos_candidato.go)
 	nube                       almacenArchivos            // bucket de S3 de esos PDF; nil: se guardan en disco
+	copiasHistoria             sync.WaitGroup             // copias a Historia Laboral en curso (historia_laboral.go)
 	psicosensometrica          psicosensometricaBase      // prueba psicosensométrica registrada en SIMA (psicosensometrica.go)
 	validacion                 validacionBase             // personas confirmadas y estado de sus etapas (validacion_personal.go)
 	consentimientos            consentimientoBase         // consentimiento informado firmado (consentimiento.go)
@@ -209,14 +213,17 @@ func NuevoControladorRRHH(cfg *configuracion.Configuracion, repo RepositorioCand
 		},
 	}
 	ritmo := ritmoDesdeConfiguracion(cfg.RitmoCT)
-	for range max(len(cuentas), 1) {
-		c.cortacircuitosCT = append(c.cortacircuitosCT, agentes.NuevoCortacircuitosComputrabajo())
+	c.cuentasCT = make([]seguimientoCuenta, max(len(cuentas), 1))
+	for i := range c.cuentasCT {
+		c.cortacircuitosCT = append(c.cortacircuitosCT, agentes.NuevoCortacircuitosComputrabajo().
+			ConAvisoApertura(func(motivo error) { c.alAbrirCuenta(i, motivo) }))
 	}
 	c.fabricaOfertas = func(cuenta int) FuenteOfertas {
 		return agentes.NuevoAgenteComputrabajo(cuentas[cuenta]).
 			ConConfiguracionRitmo(ritmo).
 			ConLimitadorRitmo(agentes.NuevoLimitadorRitmoConJitter(ritmo)).
-			ConCortacircuitos(c.cortacircuitosCT[cuenta])
+			ConCortacircuitos(c.cortacircuitosCT[cuenta]).
+			ConAvisoVerificacion(func(pendiente bool) { c.marcarVerificacion(cuenta, pendiente) })
 	}
 	c.conectarBucketDocumentos()
 	c.inicializarServiciosV2()
