@@ -2,6 +2,7 @@
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import {
     Briefcase01Icon,
+    Clock01Icon,
     ReloadIcon,
     CheckmarkCircle02Icon,
     Cancel01Icon,
@@ -87,6 +88,12 @@
       etiqueta: "Aptos primero",
       descripcion: "Primero quienes cumplen todo",
       icono: CheckmarkCircle02Icon,
+    },
+    {
+      valor: "ultimo_analisis",
+      etiqueta: "Recién analizados",
+      descripcion: "Del análisis más reciente al más antiguo",
+      icono: Clock01Icon,
     },
     {
       valor: "mayor_score",

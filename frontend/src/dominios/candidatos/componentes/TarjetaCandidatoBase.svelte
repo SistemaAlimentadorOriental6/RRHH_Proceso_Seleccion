@@ -16,12 +16,16 @@
   } from "../contratos/modelosCandidatos";
   import {
     ETIQUETA_VEREDICTO,
+    fechaUltimoAnalisis,
     resumenEstadoCandidato,
     veredictoDe,
   } from "../dominio/evaluacionEtapas";
   import BotonDescargaCandidato from "./BotonDescargaCandidato.svelte";
 
+  import { tiempoTranscurrido } from "../dominio/formatoVentanasComputrabajo";
+
   interface Propiedades {
+    ahora?: number;
     candidato: CandidatoEnVivo;
     idsVacantes: string[];
     /** Título de la vacante cuando la tarjeta se muestra en una vista transversal. */
@@ -40,6 +44,7 @@
 
   let {
     candidato,
+    ahora,
     idsVacantes,
     vacanteTitulo,
     compacta = false,
@@ -65,6 +70,7 @@
     ia: "IA",
   };
 
+  const ultimoAnalisis = $derived(fechaUltimoAnalisis(candidato));
   const veredicto = $derived(veredictoDe(candidato));
   const ev = $derived(candidato.resultado?.evaluacion_idoneidad);
   const ia = $derived(candidato.resultado?.evaluacion_ia ?? null);
@@ -83,6 +89,18 @@
     siempreMostrarResultados || candidato.fase === "completo",
   );
 </script>
+
+{#snippet antiguedad()}
+  {#if ahora !== undefined}
+    {#if ultimoAnalisis !== null}
+      <time class="subtitulo" datetime={new Date(ultimoAnalisis).toISOString()} title={new Date(ultimoAnalisis).toLocaleString("es-CO")}>
+        Último análisis {tiempoTranscurrido(ultimoAnalisis, ahora)}
+      </time>
+    {:else}
+      <span class="subtitulo">Sin fecha de análisis</span>
+    {/if}
+  {/if}
+{/snippet}
 
 {#if compacta}
   <div class="fila-superior-persona">
@@ -103,6 +121,7 @@
       <h4 title={candidato.nombre.toUpperCase()}>
         {candidato.nombre.toUpperCase()}
       </h4>
+      {@render antiguedad()}
       <span class="esqueleto esq-linea esq-corta" aria-hidden="true"></span>
     </div>
   </div>
@@ -189,6 +208,7 @@
             : "Sin cédula en perfil"}
         </span>
       {/if}
+      {@render antiguedad()}
       {#if vacanteTitulo}
         <span class="vacante" title={vacanteTitulo}>{vacanteTitulo}</span>
       {/if}

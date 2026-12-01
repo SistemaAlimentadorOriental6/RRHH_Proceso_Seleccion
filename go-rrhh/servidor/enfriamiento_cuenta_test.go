@@ -282,3 +282,30 @@ func TestGrupoArrancaMientrasElCorreoSeAnalizaSolo(t *testing.T) {
 		t.Fatalf("el correo mientras ya se analiza = %d; quería 409", otra.Code)
 	}
 }
+
+// Las ofertas importadas de carpeta o sin URL navegable de Computrabajo no se envían a Chrome.
+func TestGrupoOmiteVacantesSinURLValida(t *testing.T) {
+	ctrl, h, db, _ := controladorDosCuentas(t)
+	ctrl.servicioAnalisis.pausaCambioCuenta = 0
+	db.mu.Lock()
+	db.vacantes = []modelos.VacanteCatalogo{
+		{ID: "vac-ok", IDClave: "vac-ok", Titulo: "Conductor válido", Origen: "computrabajo", ActivaPortal: true, URLCandidatos: "https://ct/ok", CuentaIndice: 0},
+		{ID: "vac-sin-url", IDClave: "vac-sin-url", Titulo: "Operador sin URL", Origen: "computrabajo", ActivaPortal: true, URLCandidatos: "", CuentaIndice: 0},
+		{ID: "carpeta:abc", IDClave: "carpeta:abc", Titulo: "Conductor histórico", Origen: "carpeta", ActivaPortal: true, URLCandidatos: "", CuentaIndice: 0},
+	}
+	db.mu.Unlock()
+
+	rec := pedirJSON(h, http.MethodPost, "/api/v2/grupos/grupo-operador-conductor/analisis", `{"limite":1}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST grupo = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var resp RespuestaInicioAnalisisGrupoV2
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Job.OfertaID != "vac-ok" || len(resp.PendientesOfertas) != 0 {
+		t.Fatalf("solo debía encolar la vacante con URL válida: %+v", resp)
+	}
+	if len(resp.Avisos) != 1 || !strings.Contains(resp.Avisos[0], "Operador sin URL") {
+		t.Fatalf("se esperaba aviso por la vacante sin URL: %+v", resp.Avisos)
+	}
+	esperarCompletados(t, db, 1)
+}

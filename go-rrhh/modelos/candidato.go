@@ -18,18 +18,19 @@ type OfertaLaboral struct {
 
 // Candidato representa a una persona postulada con sus datos y resultados de validacion.
 type Candidato struct {
-	Indice         int    `json:"indice"`
-	Nombre         string `json:"nombre"`
-	Cedula         string `json:"cedula"`
-	URLDetalle     string `json:"url_detalle"`
-	URLFoto        string `json:"foto_url,omitempty"`
-	RutaFoto       string `json:"ruta_foto,omitempty"`
-	RutaPDF        string `json:"ruta_pdf,omitempty"`
-	RutaCVOriginal string `json:"ruta_cv_original,omitempty"`
-	RutaPerfilPDF  string `json:"ruta_perfil_pdf,omitempty"`
-	URLDescargaCV  string `json:"url_descarga_cv,omitempty"`
-	Genero         string `json:"genero,omitempty"`
-	TextoPerfil    string `json:"texto_perfil,omitempty"`
+	AnalizadoEn    *time.Time `json:"analizado_en,omitempty"`
+	Indice         int        `json:"indice"`
+	Nombre         string     `json:"nombre"`
+	Cedula         string     `json:"cedula"`
+	URLDetalle     string     `json:"url_detalle"`
+	URLFoto        string     `json:"foto_url,omitempty"`
+	RutaFoto       string     `json:"ruta_foto,omitempty"`
+	RutaPDF        string     `json:"ruta_pdf,omitempty"`
+	RutaCVOriginal string     `json:"ruta_cv_original,omitempty"`
+	RutaPerfilPDF  string     `json:"ruta_perfil_pdf,omitempty"`
+	URLDescargaCV  string     `json:"url_descarga_cv,omitempty"`
+	Genero         string     `json:"genero,omitempty"`
+	TextoPerfil    string     `json:"texto_perfil,omitempty"`
 
 	// CarpetaCandidato es donde se guardan los archivos del candidato; los agentes dejan allí sus capturas.
 	CarpetaCandidato string `json:"-"`
@@ -55,20 +56,20 @@ type Candidato struct {
 
 	// ErrorProceso se llena cuando el candidato no pudo analizarse por completo (ficha ilegible o
 	// consulta externa caída). Un candidato con error transitorio se reintenta según backoff.
-	ErrorProceso     string     `json:"error_proceso,omitempty"`
-	TipoErrorProceso string     `json:"tipo_error_proceso,omitempty"` // transitorio | datos_revision
-	ReintentosTecnicos int      `json:"reintentos_tecnicos,omitempty"`
+	ErrorProceso       string     `json:"error_proceso,omitempty"`
+	TipoErrorProceso   string     `json:"tipo_error_proceso,omitempty"` // transitorio | datos_revision
+	ReintentosTecnicos int        `json:"reintentos_tecnicos,omitempty"`
 	ProximoReintentoEn *time.Time `json:"proximo_reintento_en,omitempty"`
 
 	// Identidad estable y contexto multi-vacante para vistas v2 y deduplicación en grupos.
-	IdentidadEstable         string                   `json:"identidad_estable,omitempty"`
-	PostulacionID            string                   `json:"postulacion_id,omitempty"`
-	PersonaID                string                   `json:"persona_id,omitempty"`
-	OfertaID                 string                   `json:"oferta_id,omitempty"`
-	OfertaTitulo             string                   `json:"oferta_titulo,omitempty"`
-	Origen                   string                   `json:"origen,omitempty"`
-	SlugUnico                string                   `json:"slug_unico,omitempty"`
-	OrigenValidaciones       string                   `json:"origen_validaciones,omitempty"`
+	IdentidadEstable          string                   `json:"identidad_estable,omitempty"`
+	PostulacionID             string                   `json:"postulacion_id,omitempty"`
+	PersonaID                 string                   `json:"persona_id,omitempty"`
+	OfertaID                  string                   `json:"oferta_id,omitempty"`
+	OfertaTitulo              string                   `json:"oferta_titulo,omitempty"`
+	Origen                    string                   `json:"origen,omitempty"`
+	SlugUnico                 string                   `json:"slug_unico,omitempty"`
+	OrigenValidaciones        string                   `json:"origen_validaciones,omitempty"`
 	PostulacionesRelacionadas []PostulacionRelacionada `json:"postulaciones_relacionadas,omitempty"`
 
 	// Omision viene cuando no se consultó nada porque la cédula ya estaba registrada.

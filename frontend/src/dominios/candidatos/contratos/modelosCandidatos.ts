@@ -69,7 +69,7 @@ export interface OmisionApi {
   oferta_titulo?: string;
 }
 export type FiltroCandidatos = 'todos' | 'reclutamiento' | 'aptos' | 'semilleros' | 'pendientes' | 'no_aptos';
-export type OrdenCandidatos = 'defecto' | 'mayor_score' | 'menor_score' | 'reciente' | 'indice' | 'nombre';
+export type OrdenCandidatos = 'defecto' | 'ultimo_analisis' | 'mayor_score' | 'menor_score' | 'reciente' | 'indice' | 'nombre';
 
 export interface ResumenKpis {
   postulados: number;
@@ -184,6 +184,7 @@ export interface PostulacionRelacionada {
 }
 
 export interface CandidatoApi {
+  analizado_en?: string;
   identidad_estable?: string;
   postulacion_id?: string;
   persona_id?: string;

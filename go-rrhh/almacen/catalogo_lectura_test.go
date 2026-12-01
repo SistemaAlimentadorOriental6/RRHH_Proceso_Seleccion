@@ -97,11 +97,11 @@ func TestCandidatosDeAlcancePaginadosDeduplicacionYOrden(t *testing.T) {
 				return consultaStub{cols: []string{"postulados", "personas_unicas", "aptos", "pendientes", "en_pausa", "semilleros", "no_aptos"}, rows: [][]driver.Value{{int64(3), int64(2), int64(2), int64(0), int64(0), int64(1), int64(0)}}}, nil
 			case strings.Contains(q, "COALESCE((SELECT ia.score_total"):
 				return consultaStub{
-					cols: []string{"id", "persona_id", "id_computrabajo", "titulo", "origen", "dictamen", "etapa_actual", "verificacion_pendiente", "clasificacion", "actualizado_en", "indice", "nombre", "cedula_cifrada", "score"},
+					cols: []string{"id", "persona_id", "id_computrabajo", "titulo", "origen", "dictamen", "etapa_actual", "verificacion_pendiente", "clasificacion", "actualizado_en", "indice", "nombre", "cedula_cifrada", "score", "analizado_en"},
 					rows: [][]driver.Value{
-						{postA2, perA, "CORREOHOJASDEVIDA", "Correo", "correo", "no_apto", "completado", false, "semillero", ahora, int64(2), "Andrés Gómez", cedA, int64(70)},
-						{postA1, perA, "OF1", "Operador", "computrabajo", "apto", "completado", false, "reclutado_p1", ahora.Add(-time.Minute), int64(1), "Andrés Gómez", cedA, int64(82)},
-						{postB1, perB, "OF2", "Conductor", "computrabajo", "apto", "completado", false, "reclutado_p1", ahora, int64(1), "Beatriz Ruiz", cedB, int64(94)},
+						{postA2, perA, "CORREOHOJASDEVIDA", "Correo", "correo", "no_apto", "completado", false, "semillero", ahora, int64(2), "Andrés Gómez", cedA, int64(70), ahora},
+						{postA1, perA, "OF1", "Operador", "computrabajo", "apto", "completado", false, "reclutado_p1", ahora.Add(-time.Minute), int64(1), "Andrés Gómez", cedA, int64(82), ahora.Add(-time.Hour)},
+						{postB1, perB, "OF2", "Conductor", "computrabajo", "apto", "completado", false, "reclutado_p1", ahora, int64(1), "Beatriz Ruiz", cedB, int64(94), nil},
 					},
 				}, nil
 			case strings.Contains(q, "SELECT po.id, po.persona_id, po.dictamen"):
@@ -139,7 +139,14 @@ func TestCandidatosDeAlcancePaginadosDeduplicacionYOrden(t *testing.T) {
 		t.Fatalf("debía elegir la postulación apta (%s) y adjuntar 2 relacionadas: %+v", idTexto(postA1), pag.Items[1].PostulacionesRelacionadas)
 	}
 
-	// 2. Búsqueda por cédula cifrada.
+	recientes, err := a.CandidatosDeAlcancePaginados(context.Background(), []string{"OF1", "CORREOHOJASDEVIDA"},
+		pag.Alcance, modelos.ConsultaCandidatos{DeduplicarPersona: true, Orden: "ultimo_analisis", Limite: 1})
+	if err != nil || len(recientes.Items) != 1 || recientes.Items[0].PostulacionID != idTexto(postA1) ||
+		recientes.Items[0].AnalizadoEn == nil || !recientes.Items[0].AnalizadoEn.Equal(ahora) {
+		t.Fatalf("primera página por último análisis de la persona: %+v, %v", recientes, err)
+	}
+
+	// Búsqueda por cédula cifrada.
 	pagCed, err := a.CandidatosDeAlcancePaginados(
 		context.Background(),
 		[]string{"OF1", "CORREOHOJASDEVIDA"},
@@ -251,8 +258,8 @@ func TestSincronizarCatalogoYTransversalYPostulacionPorID(t *testing.T) {
 				return consultaStub{cols: []string{"p", "pu", "a", "pe", "ep", "s", "na"}, rows: [][]driver.Value{{int64(1), int64(1), int64(0), int64(0), int64(0), int64(1), int64(0)}}}, nil
 			case strings.Contains(q, "COALESCE((SELECT ia.score_total"):
 				return consultaStub{
-					cols: []string{"id", "persona_id", "id_ct", "titulo", "origen", "dictamen", "etapa", "vp", "clasif", "act", "ind", "nom", "ced", "sc"},
-					rows: [][]driver.Value{{postA, perA, "OF1", "Operador", "computrabajo", "no_apto", "completado", false, "semillero", ahora, int64(1), "Mateo Diaz", cedA, int64(65)}},
+					cols: []string{"id", "persona_id", "id_ct", "titulo", "origen", "dictamen", "etapa", "vp", "clasif", "act", "ind", "nom", "ced", "sc", "analizado_en"},
+					rows: [][]driver.Value{{postA, perA, "OF1", "Operador", "computrabajo", "no_apto", "completado", false, "semillero", ahora, int64(1), "Mateo Diaz", cedA, int64(65), ahora}},
 				}, nil
 			case strings.Contains(q, "SELECT po.id, po.persona_id, po.dictamen"):
 				return consultaStub{

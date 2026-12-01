@@ -168,6 +168,10 @@
   }
 
   let reloj = $state(Date.now());
+  $effect(() => {
+    const intervalo = setInterval(() => (reloj = Date.now()), 60_000);
+    return () => clearInterval(intervalo);
+  });
   function enReposo(c: CandidatoEnVivo): boolean {
     return c.terminadoEn !== null && reloj - c.terminadoEn < REPOSO_TARJETA_MS;
   }
@@ -583,6 +587,7 @@
               </div>
             {:else if almacenCandidatosVacante.candidatos.length > 0}
               <CarrilColaAnalisis
+                ahora={reloj}
                 {candidatosCola}
                 idsVacantes={idsDescarga}
                 {enCamino}
@@ -635,6 +640,7 @@
                         out:fade={{ duration: 120 }}
                       >
                         <TarjetaCandidatoBase
+                          ahora={reloj}
                           {candidato}
                           idsVacantes={idsDescarga}
                           alAbrirFlujo={() =>

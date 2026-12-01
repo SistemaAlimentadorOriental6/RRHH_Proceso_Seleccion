@@ -142,7 +142,11 @@ func (a *AgenteComputrabajo) navegar(ses context.Context, u string) (err error) 
 	if err := a.cortacircuitos.Permitir(); err != nil {
 		return permanente(err)
 	}
-	resp, err := chromedp.RunResponse(ses, chromedp.Navigate(u))
+	destino, errURL := url.Parse(strings.TrimSpace(u))
+	if errURL != nil || (destino.Scheme != "http" && destino.Scheme != "https") || destino.Host == "" {
+		return permanente(fmt.Errorf("URL de Computrabajo inválida o vacía (%q)", u))
+	}
+	resp, err := chromedp.RunResponse(ses, chromedp.Navigate(destino.String()))
 	if err != nil {
 		return err
 	}

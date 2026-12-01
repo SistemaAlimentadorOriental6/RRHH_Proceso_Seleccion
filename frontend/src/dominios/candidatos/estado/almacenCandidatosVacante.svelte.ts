@@ -861,6 +861,9 @@ export class AlmacenCandidatosVacante {
       registro: existente.registro.length > 0 ? existente.registro : nuevo.registro,
       terminadoEn: existente.terminadoEn ?? nuevo.terminadoEn
     };
+    if (fusionado.resultado && !fusionado.resultado.analizado_en && existente.resultado?.analizado_en) {
+      fusionado.resultado = { ...fusionado.resultado, analizado_en: existente.resultado.analizado_en };
+    }
 
     if (claveExistente && claveExistente !== fusionado.identidadEstable) {
       this.porIdentidad.delete(claveExistente);
@@ -1137,6 +1140,9 @@ export class AlmacenCandidatosVacante {
       !r.cache && previo?.fase !== 'completo' && !repitiendo
         ? Date.now()
         : (previo?.terminadoEn ?? null);
+    if (adaptado.resultado && !adaptado.resultado.analizado_en && previo?.resultado?.analizado_en) {
+      adaptado.resultado = { ...adaptado.resultado, analizado_en: previo.resultado.analizado_en };
+    }
 
     let completo: CandidatoEnVivo = {
       ...adaptado,

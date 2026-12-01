@@ -429,6 +429,7 @@ type cabeceraPostulacion struct {
 	verifPend     bool
 	clasificacion string
 	actualizadoEn time.Time
+	analizadoEn   *time.Time
 	indice        int
 	nombre        string
 	cedulaCifrada []byte
@@ -501,7 +502,8 @@ func (a *Almacen) paginarPostulacionesAlcance(
 		`SELECT po.id, po.persona_id, o.id_computrabajo, o.titulo, o.origen,
 		        po.dictamen, po.etapa_actual, po.verificacion_pendiente, COALESCE(po.clasificacion, ''),
 		        po.actualizado_en, COALESCE(pf.indice, 0), COALESCE(pf.nombre, ''), pe.cedula_cifrada,
-		        COALESCE((SELECT ia.score_total FROM evaluaciones_ia ia WHERE ia.postulacion_id = po.id AND ia.vigente = 1 LIMIT 1), -1)
+		        COALESCE((SELECT ia.score_total FROM evaluaciones_ia ia WHERE ia.postulacion_id = po.id AND ia.vigente = 1 LIMIT 1), -1),
+		        (SELECT MAX(ev.evaluado_en) FROM evaluaciones_idoneidad ev WHERE ev.postulacion_id = po.id)
 		   FROM postulaciones po
 		   JOIN ofertas o   ON o.id = po.oferta_id
 		   JOIN personas pe ON pe.id = po.persona_id
@@ -518,7 +520,7 @@ func (a *Almacen) paginarPostulacionesAlcance(
 		if err := filas.Scan(
 			&c.postulacionID, &c.personaID, &c.ofertaID, &c.ofertaTitulo, &c.origen,
 			&c.dictamen, &c.etapaActual, &c.verifPend, &c.clasificacion,
-			&c.actualizadoEn, &c.indice, &c.nombre, &c.cedulaCifrada, &c.scoreIA,
+			&c.actualizadoEn, &c.indice, &c.nombre, &c.cedulaCifrada, &c.scoreIA, &c.analizadoEn,
 		); err != nil {
 			return modelos.PaginaCandidatosRespuesta{}, err
 		}
@@ -580,6 +582,7 @@ func (a *Almacen) paginarPostulacionesAlcance(
 		items = make([]modelos.Candidato, 0, len(pagina))
 		for _, p := range pagina {
 			if c, ok := porID[idTexto(p.postulacionID)]; ok {
+				c.AnalizadoEn = p.analizadoEn
 				items = append(items, c)
 			}
 		}
@@ -622,6 +625,11 @@ func deduplicarCabecerasPorPersona(lista []cabeceraPostulacion) []cabeceraPostul
 			return miembros[i].actualizadoEn.After(miembros[j].actualizadoEn)
 		})
 		principal := miembros[0]
+		for _, m := range miembros[1:] {
+			if m.analizadoEn != nil && (principal.analizadoEn == nil || m.analizadoEn.After(*principal.analizadoEn)) {
+				principal.analizadoEn = m.analizadoEn
+			}
+		}
 		if len(miembros) > 1 {
 			principal.relacionadas = make([]modelos.PostulacionRelacionada, 0, len(miembros))
 			for _, m := range miembros {
@@ -680,6 +688,20 @@ func normalizarTextoBusqueda(s string) string {
 
 func ordenarCabeceras(lista []cabeceraPostulacion, orden string) {
 	switch strings.ToLower(strings.TrimSpace(orden)) {
+	case "ultimo_analisis":
+		sort.SliceStable(lista, func(i, j int) bool {
+			a, b := lista[i].analizadoEn, lista[j].analizadoEn
+			if a == nil && b != nil {
+				return false
+			}
+			if a != nil && b == nil {
+				return true
+			}
+			if a != nil && !a.Equal(*b) {
+				return a.After(*b)
+			}
+			return string(lista[i].postulacionID) < string(lista[j].postulacionID)
+		})
 	case "indice":
 		sort.SliceStable(lista, func(i, j int) bool {
 			if lista[i].indice != lista[j].indice {

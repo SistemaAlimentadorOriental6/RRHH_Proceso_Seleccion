@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -363,11 +364,11 @@ func (s *ServicioAnalisis) resolverOfertaAnalisis(ctx context.Context, id string
 				if v.Excluida || (s.puerta != nil && s.puerta.EstaExcluida(v.Titulo)) {
 					return nil, fmt.Errorf("%w: la vacante %q está excluida de análisis", ErrReglaNegocio, v.Titulo)
 				}
-				if v.URLCandidatos != "" || soloLocal {
+				if urlPortalValida(v.URLCandidatos) || soloLocal {
 					return &modelos.OfertaLaboral{
 						ID:            v.ID,
 						Titulo:        v.Titulo,
-						URLCandidatos: v.URLCandidatos,
+						URLCandidatos: strings.TrimSpace(v.URLCandidatos),
 						Cuenta:        v.CuentaIndice,
 					}, nil
 				}
@@ -450,6 +451,7 @@ func (s *ServicioAnalisis) IniciarAnalisisGrupo(ctx context.Context, slugGrupo s
 	}
 
 	var elegibles []modelos.OfertaLaboral
+	var avisos []string
 	idsMiembros := map[string]bool{}
 	requiereCT := false
 	correoExterno := s.correoEnAnalisisAutomatico()
@@ -466,14 +468,23 @@ func (s *ServicioAnalisis) IniciarAnalisisGrupo(ctx context.Context, slugGrupo s
 			idsMiembros[strings.ToUpper(o.ID)] = true
 			continue
 		}
+		if m.Origen == "carpeta" {
+			continue // histórico importado desde disco: no existe como oferta navegable en Computrabajo
+		}
 		if s.puerta != nil && s.puerta.ComputrabajoDesactivado() {
 			continue // el grupo se analiza solo con el correo
+		}
+		urlCand := strings.TrimSpace(m.URLCandidatos)
+		if !urlPortalValida(urlCand) {
+			log.Printf("[!] Grupo %q: se omite %q (%s) por URL de Computrabajo vacía o inválida (%q)", slugGrupo, m.Titulo, m.ID, m.URLCandidatos)
+			avisos = append(avisos, fmt.Sprintf("Se omitió %q porque no tiene URL válida de Computrabajo", m.Titulo))
+			continue
 		}
 		requiereCT = true
 		elegibles = append(elegibles, modelos.OfertaLaboral{
 			ID:            m.ID,
 			Titulo:        m.Titulo,
-			URLCandidatos: m.URLCandidatos,
+			URLCandidatos: urlCand,
 			Cuenta:        m.CuentaIndice,
 		})
 		idsMiembros[strings.ToUpper(m.ID)] = true
@@ -485,7 +496,6 @@ func (s *ServicioAnalisis) IniciarAnalisisGrupo(ctx context.Context, slugGrupo s
 	if len(elegibles) == 0 {
 		return RespuestaInicioAnalisisGrupoV2{}, fmt.Errorf("%w: el grupo %q no tiene vacantes activas", ErrReglaNegocio, slugGrupo)
 	}
-	var avisos []string
 	if correoExterno != nil {
 		avisos = append(avisos, "Las hojas de vida por correo ya se están analizando de forma automática; se analizan solo las vacantes de Computrabajo")
 	}
@@ -582,6 +592,12 @@ func (s *ServicioAnalisis) IniciarAnalisisGrupo(ctx context.Context, slugGrupo s
 		PendientesOfertas: pendIDs,
 		Avisos:            avisos,
 	}, nil
+}
+
+// urlPortalValida comprueba que una oferta del portal tenga URL http(s) navegable antes de abrir Chrome.
+func urlPortalValida(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 // cuentaPortal es la cuenta de Computrabajo que usa la vacante; -1 para la del correo, que no entra al portal.

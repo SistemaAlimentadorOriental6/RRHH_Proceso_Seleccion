@@ -12,6 +12,7 @@
   interface Propiedades {
     candidatosCola: CandidatoEnVivo[];
     idsVacantes: string[];
+    ahora?: number;
     enCamino: Set<string>;
     esperaTurno: (c: CandidatoEnVivo) => boolean;
     enReposo: (c: CandidatoEnVivo) => boolean;
@@ -22,6 +23,7 @@
 
   let {
     candidatosCola,
+    ahora,
     idsVacantes,
     enCamino,
     esperaTurno,
@@ -133,6 +135,7 @@
             out:fade={{ duration: 120 }}
           >
             <TarjetaCandidatoBase
+              {ahora}
               {candidato}
               {idsVacantes}
               compacta={esCompacta(candidato)}

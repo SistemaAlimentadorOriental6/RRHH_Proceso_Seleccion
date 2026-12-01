@@ -47,7 +47,7 @@ func normalizarConsultaCandidatos(c modelos.ConsultaCandidatos) (modelos.Consult
 	switch c.Orden {
 	case "", "defecto", "reciente":
 		c.Orden = "reciente"
-	case "indice", "nombre", "mayor_score", "menor_score":
+	case "ultimo_analisis", "indice", "nombre", "mayor_score", "menor_score":
 	default:
 		return c, fmt.Errorf("%w: orden inválido %q", ErrParametro, c.Orden)
 	}

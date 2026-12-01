@@ -96,6 +96,15 @@ describe('evaluacionEtapas', () => {
     expect(etapas.runt?.estado).toBe('ok');
   });
 
+  it('ordena por último análisis tanto en vivo como guardado y deja al final a quien no tiene fecha', () => {
+    const historico = candidatoDesdeApi(crearApi({ analizado_en: '2026-12-01T10:00:00Z' }));
+    const enVivo = candidatoDesdeApi(crearApi({}));
+    enVivo.terminadoEn = Date.parse('2026-12-01T11:00:00Z');
+    const sinFecha = candidatoDesdeApi(crearApi({}));
+    expect(filtrarYOrdenarCandidatos([sinFecha, historico, enVivo], { orden: 'ultimo_analisis' }))
+      .toEqual([enVivo, historico, sinFecha]);
+  });
+
   it('filtra por busqueda y ordena por score de IA (mayor_score / menor_score)', () => {
     const c1 = candidatoDesdeApi(
       crearApi({

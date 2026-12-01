@@ -335,6 +335,12 @@ const PESO_ORDEN_VEREDICTO: Record<Veredicto, number> = {
   omitido: 4
 };
 
+export function fechaUltimoAnalisis(c: CandidatoEnVivo): number | null {
+  const guardada = Date.parse(c.resultado?.analizado_en ?? '');
+  if (!Number.isFinite(guardada)) return c.terminadoEn;
+  return Math.max(guardada, c.terminadoEn ?? guardada);
+}
+
 export function filtrarYOrdenarCandidatos(
   candidatos: CandidatoEnVivo[],
   opciones: {
@@ -353,6 +359,10 @@ export function filtrarYOrdenarCandidatos(
   });
 
   return [...filtrados].sort((a, b) => {
+    if (orden === 'ultimo_analisis') {
+      const diferencia = (fechaUltimoAnalisis(b) ?? 0) - (fechaUltimoAnalisis(a) ?? 0);
+      return diferencia || a.identidadEstable.localeCompare(b.identidadEstable);
+    }
     if (orden === 'mayor_score' || orden === 'menor_score') {
       const sa = a.resultado?.evaluacion_ia?.score_total ?? null;
       const sb = b.resultado?.evaluacion_ia?.score_total ?? null;
