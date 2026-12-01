@@ -191,7 +191,13 @@ export class ServicioFlujoEnVivo {
       if (token !== this.tokenActual || this.postulacionActivaId !== postulacionId) {
         return;
       }
-      this.citacionDetectada = { estado: 'lista', citacion };
+      if ('fechaTexto' in citacion) {
+        this.citacionDetectada = { estado: 'lista', citacion };
+      } else {
+        this.citacionDetectada = citacion.motivoBloqueo
+          ? { estado: 'bloqueada', motivoBloqueo: citacion.motivoBloqueo }
+          : { estado: 'sin_citacion' };
+      }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return;
       if (token !== this.tokenActual || this.postulacionActivaId !== postulacionId) {

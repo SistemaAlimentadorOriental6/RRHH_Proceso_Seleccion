@@ -1,6 +1,7 @@
 import type {
   CandidatoApi,
   CitacionApi,
+  EstadoCitacionApi,
   ConsultaCandidatosParams,
   ContactoCandidatoApi,
   DatosCandidatoEnvio,
@@ -41,7 +42,7 @@ export interface RepositorioCandidatos {
 
   obtenerEstadoSolicitud(postulacionId: string, senal?: AbortSignal): Promise<EstadoSolicitudApi>;
 
-  obtenerCitacion(postulacionId: string, senal?: AbortSignal): Promise<CitacionApi>;
+  obtenerCitacion(postulacionId: string, senal?: AbortSignal): Promise<EstadoCitacionApi>;
 
   citarPostulacion(postulacionId: string): Promise<CitacionApi>;
 

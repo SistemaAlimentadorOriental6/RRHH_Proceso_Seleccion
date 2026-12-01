@@ -401,6 +401,8 @@ export interface EstadoSolicitudApi {
   edad?: number;
 }
 
+export type EstadoCitacionApi = CitacionApi | { estado: 'sin_citacion'; motivoBloqueo?: string };
+
 export interface CitacionApi {
   motivoBloqueo?: string;
   id: string;

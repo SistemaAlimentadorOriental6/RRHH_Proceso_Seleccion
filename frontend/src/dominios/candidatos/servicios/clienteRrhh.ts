@@ -8,6 +8,7 @@ import {
 import type {
   CandidatoApi,
   CitacionApi,
+  EstadoCitacionApi,
   ContactoCandidatoApi,
   DatosCandidatoEnvio,
   EstadoSolicitudApi,
@@ -82,7 +83,7 @@ export function obtenerEstadoSolicitud(
   return clienteCandidatosHttpPorDefecto.obtenerEstadoSolicitud(postulacionId, senal);
 }
 
-export function obtenerCitacion(postulacionId: string, senal?: AbortSignal): Promise<CitacionApi> {
+export function obtenerCitacion(postulacionId: string, senal?: AbortSignal): Promise<EstadoCitacionApi> {
   return clienteCandidatosHttpPorDefecto.obtenerCitacion(postulacionId, senal);
 }
 

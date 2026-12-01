@@ -1,5 +1,5 @@
 ﻿<script lang="ts">
-  import { untrack } from "svelte";
+  import { onDestroy, untrack } from "svelte";
   import { flip } from "svelte/animate";
   import { fade, fly } from "svelte/transition";
   import { cubicInOut, cubicOut } from "svelte/easing";
@@ -193,6 +193,16 @@
 
   const enCamino = new SvelteSet<string>();
   const programados = new Set<string>();
+  const temporizadores = new Map<string, ReturnType<typeof setTimeout>>();
+  function programarTraslado(clave: string, espera: number) {
+    temporizadores.set(clave, setTimeout(() => {
+      temporizadores.delete(clave);
+      llevar(clave);
+    }, espera));
+  }
+  onDestroy(() => {
+    for (const t of temporizadores.values()) clearTimeout(t);
+  });
 
   const esperaTurno = (c: CandidatoEnVivo) =>
     c.terminadoEn !== null && c.fase === "completo" && !estaDespachado(c);
@@ -247,7 +257,7 @@
     );
 
     if (resultado === "ocupado") {
-      setTimeout(() => llevar(identidad), 500);
+      programarTraslado(identidad, 500);
       return;
     }
     if (resultado === "iniciado" && !saleDeVista) {
@@ -274,7 +284,7 @@
         0,
         (c.terminadoEn as number) + ESPERA_ANTES_DE_LLEVAR_MS - Date.now(),
       );
-      setTimeout(() => llevar(clave), espera);
+      programarTraslado(clave, espera);
     }
   });
 

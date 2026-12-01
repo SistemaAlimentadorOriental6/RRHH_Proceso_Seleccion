@@ -9,6 +9,7 @@ import { RESUMEN_KPIS_VACIO } from '../dominio/calculoKpis';
 import type {
   CandidatoApi,
   CitacionApi,
+  EstadoCitacionApi,
   ConsultaCandidatosParams,
   ContactoCandidatoApi,
   DatosCandidatoEnvio,
@@ -146,9 +147,9 @@ export class ClienteCandidatosHttp implements RepositorioCandidatos {
     );
   }
 
-  async obtenerCitacion(postulacionId: string, senal?: AbortSignal): Promise<CitacionApi> {
-    const { codigo, cuerpo } = await pedirPublico<CitacionApi & { error?: string }>(
-      `/api/postulaciones/${encodeURIComponent(postulacionId)}/citacion`,
+  async obtenerCitacion(postulacionId: string, senal?: AbortSignal): Promise<EstadoCitacionApi> {
+    const { codigo, cuerpo } = await pedirPublico<EstadoCitacionApi & { error?: string }>(
+      `/api/postulaciones/${encodeURIComponent(postulacionId)}/citacion?vista=estado`,
       { signal: senal, credentials: 'include' }
     );
     if (codigo === 401 && typeof window !== 'undefined') {

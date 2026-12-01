@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -206,6 +207,8 @@ type respuestaOllama struct {
 	EvalCount       int    `json:"eval_count"`
 }
 
+var errRepeticionOllama = errors.New("Ollama abortó la generación por repetición de tokens")
+
 // generarOllama envía el prompt al modelo local indicado. Solo entiende texto: si el mensaje trae archivos
 // (escaneos, fotos) se rechaza, y quien llama lo deja como adjunto sin leer. sinPensar apaga el razonamiento de
 // modelos como deepseek-r1: si no, gastan todos los tokens pensando y la respuesta llega vacía.
@@ -236,6 +239,22 @@ func (a *AgenteIA) generarOllama(ctx context.Context, modelo string, sinPensar b
 	if sinPensar {
 		cuerpo["think"] = false
 	}
+	texto, err := a.enviarOllama(ctx, cuerpo)
+	if !errors.Is(err, errRepeticionOllama) || ctx.Err() != nil {
+		return texto, err
+	}
+	// La semilla fija reproduciría la misma secuencia que el motor acaba de abortar.
+	opciones := cuerpo["options"].(map[string]any)
+	opciones["seed"] = 8
+	opciones["repeat_penalty"] = 1.15
+	texto, err = a.enviarOllama(ctx, cuerpo)
+	if errors.Is(err, errRepeticionOllama) {
+		return "", permanente(err)
+	}
+	return texto, err
+}
+
+func (a *AgenteIA) enviarOllama(ctx context.Context, cuerpo map[string]any) (string, error) {
 	datos, err := json.Marshal(cuerpo)
 	if err != nil {
 		return "", permanente(err)
@@ -252,6 +271,11 @@ func (a *AgenteIA) generarOllama(ctx context.Context, modelo string, sinPensar b
 	defer resp.Body.Close()
 	crudo, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if resp.StatusCode != http.StatusOK {
+		var fallo struct{ Error string }
+		if resp.StatusCode == http.StatusInternalServerError && json.Unmarshal(crudo, &fallo) == nil &&
+			strings.Contains(strings.ToLower(fallo.Error), "token repeat limit reached") {
+			return "", fmt.Errorf("%w: %s", errRepeticionOllama, fallo.Error)
+		}
 		err := fmt.Errorf("Ollama respondió HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(crudo[:min(len(crudo), 300)])))
 		if resp.StatusCode >= 500 {
 			return "", err
@@ -263,7 +287,7 @@ func (a *AgenteIA) generarOllama(ctx context.Context, modelo string, sinPensar b
 		return "", fmt.Errorf("respuesta del modelo local ilegible: %w", err)
 	}
 	// Los tokens de entrada muestran si el prompt cabe en la ventana: si pasa de num_ctx, Ollama lo recorta.
-	fmt.Printf("[IA] %s (local, contexto %d): %d tokens de entrada y %d de salida\n", modelo, a.cfg.OllamaContexto, r.PromptEvalCount, r.EvalCount)
+	fmt.Printf("[IA] %s (local, contexto %d): %d tokens de entrada y %d de salida\n", cuerpo["model"], a.cfg.OllamaContexto, r.PromptEvalCount, r.EvalCount)
 	texto := strings.TrimSpace(r.Response)
 	if texto == "" {
 		return "", fmt.Errorf("el modelo local devolvió una respuesta vacía (%s)", r.DoneReason)

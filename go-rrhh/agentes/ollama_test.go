@@ -3,6 +3,7 @@ package agentes
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -47,6 +48,30 @@ func TestOllamaEnviaElPromptYLeeLaRespuesta(t *testing.T) {
 	opciones, _ := recibido["options"].(map[string]any)
 	if opciones["num_ctx"] != float64(16384) {
 		t.Errorf("num_ctx = %v, quiero 16384", opciones["num_ctx"])
+	}
+}
+
+func TestOllamaRecuperaRepeticion(t *testing.T) {
+	llamadas := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		llamadas++
+		if llamadas == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"error":"prediction aborted, token repeat limit reached"}`)
+			return
+		}
+		var peticion struct {
+			Options map[string]float64
+		}
+		if err := json.NewDecoder(r.Body).Decode(&peticion); err != nil || peticion.Options["seed"] == 7 || peticion.Options["repeat_penalty"] <= 1 {
+			t.Errorf("reintento sin ajuste de generación: %v, %v", peticion, err)
+		}
+		fmt.Fprint(w, `{"response":"recuperado"}`)
+	}))
+	defer srv.Close()
+	texto, err := agenteOllama(t, srv.URL).generar(context.Background(), "prueba", true, 512)
+	if err != nil || llamadas != 2 || texto != "recuperado" {
+		t.Fatalf("llamadas=%d, texto=%q, err=%v", llamadas, texto, err)
 	}
 }
 

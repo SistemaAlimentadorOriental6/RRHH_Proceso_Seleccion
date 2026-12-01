@@ -129,6 +129,16 @@ func TestEstadoCitacionExponeElMotivoDeBloqueo(t *testing.T) {
 		if rr.Code != c.codigo || strings.Contains(rr.Body.String(), "motivoBloqueo") != c.conMotivo || strings.Contains(rr.Body.String(), "fallo interno") {
 			t.Errorf("%s: %d %s", c.nombre, rr.Code, rr.Body)
 		}
+		if c.guardada == nil {
+			req := httptest.NewRequest(http.MethodGet, "/?vista=estado", nil)
+			req.SetPathValue("id", idCitacion)
+			estado := httptest.NewRecorder()
+			controladorCitas(falsas, &whatsappFalso{}).ManejarEstadoCitacion(estado, req)
+			if estado.Code != http.StatusOK || !strings.Contains(estado.Body.String(), `"estado":"sin_citacion"`) ||
+				strings.Contains(estado.Body.String(), "motivoBloqueo") != c.conMotivo {
+				t.Errorf("vista de estado (%s): %d %s", c.nombre, estado.Code, estado.Body)
+			}
+		}
 	}
 }
 

@@ -513,6 +513,12 @@ func (c *ControladorRRHH) ManejarEstadoCitacion(w http.ResponseWriter, r *http.R
 		if motivo := c.motivoBloqueo(r.Context(), id); motivo != "" {
 			cuerpo["motivoBloqueo"] = motivo
 		}
+		if r.URL.Query().Get("vista") == "estado" {
+			delete(cuerpo, "error")
+			cuerpo["estado"] = "sin_citacion"
+			ResponderJSON(w, http.StatusOK, cuerpo)
+			return
+		}
 		ResponderJSON(w, http.StatusNotFound, cuerpo)
 	case errors.Is(err, almacen.ErrCitacionPendiente):
 		ResponderJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})

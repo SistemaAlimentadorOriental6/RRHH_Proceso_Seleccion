@@ -287,7 +287,8 @@ export function candidatoDesdeApi(
     nombre: r.nombre,
     cedula,
     urlDetalle: r.url_detalle,
-    fotoUrl: r.foto_url || retratoIniciales(r.nombre),
+    fotoUrl: r.foto_url && !/^https?:\/\/ii\.ct-stc\.com\/\d+\/logo/i.test(r.foto_url)
+      ? r.foto_url : retratoIniciales(r.nombre),
     fase: 'completo',
     etapas: etapasDesdeResultado(r),
     registro: [],
