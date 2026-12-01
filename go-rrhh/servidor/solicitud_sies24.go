@@ -134,6 +134,7 @@ func (c *ControladorRRHH) ManejarSolicitudSIES24(w http.ResponseWriter, r *http.
 	texto, cuerpoHTML := cuerpoSIES24(filas)
 	err := c.correoExamenes.Enviar(r.Context(), notificaciones.Mensaje{
 		Destino: c.cfg.SIES24Destinatario,
+		Copias:  c.cfg.SIES24Copias,
 		Asunto:  "Resultado del estudio de seguridad SIES24",
 		Cuerpo:  texto,
 		HTML:    cuerpoHTML,

@@ -129,6 +129,7 @@ func (c *ControladorRRHH) enviarLoteSIES24(ctx context.Context, origen string) (
 	defer cancelar()
 	err = c.correoExamenes.Enviar(envio, notificaciones.Mensaje{
 		Destino: c.cfg.SIES24Destinatario,
+		Copias:  c.cfg.SIES24Copias,
 		Asunto:  "Solicitud de validación de personal SAO6",
 		Cuerpo:  texto,
 		HTML:    cuerpoHTML,

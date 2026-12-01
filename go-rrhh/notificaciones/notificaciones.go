@@ -20,6 +20,7 @@ import (
 // Mensaje es el contenido a entregar; Destino es una dirección de correo, un teléfono, etc. según el canal.
 type Mensaje struct {
 	Destino string
+	Copias  []string // Destinatarios visibles en CC para el canal de correo.
 	Asunto  string
 	Cuerpo  string
 	// HTML es opcional: si viene, el correo sale multipart con Cuerpo como alternativa en texto plano.
@@ -104,6 +105,25 @@ func (s *SMTP) Enviar(ctx context.Context, m Mensaje) error {
 	var msg strings.Builder
 	msg.WriteString("From: " + remitente.String() + "\r\n")
 	msg.WriteString("To: " + destino.String() + "\r\n")
+	destinatarios := []string{destino.Address}
+	vistos := map[string]bool{strings.ToLower(destino.Address): true}
+	var copias []string
+	for _, valor := range m.Copias {
+		copia, err := mail.ParseAddress(valor)
+		if err != nil || strings.ContainsAny(valor, "\r\n") {
+			return errors.New("dirección inválida en las copias del correo")
+		}
+		clave := strings.ToLower(copia.Address)
+		if vistos[clave] {
+			continue
+		}
+		vistos[clave] = true
+		destinatarios = append(destinatarios, copia.Address)
+		copias = append(copias, copia.String())
+	}
+	if len(copias) > 0 {
+		msg.WriteString("Cc: " + strings.Join(copias, ",\r\n ") + "\r\n")
+	}
 	msg.WriteString("Subject: " + mime.QEncoding.Encode("utf-8", strings.NewReplacer("\r", " ", "\n", " ").Replace(m.Asunto)) + "\r\n")
 	// Message-ID propio: permite rastrear el correo en los logs del servidor SMTP.
 	aleatorio := make([]byte, 8)
@@ -148,7 +168,7 @@ func (s *SMTP) Enviar(ctx context.Context, m Mensaje) error {
 	inicio := time.Now()
 	hecho := make(chan error, 1)
 	go func() {
-		hecho <- smtp.SendMail(net.JoinHostPort(s.cfg.Host, s.cfg.Puerto), auth, remitente.Address, []string{destino.Address}, []byte(msg.String()))
+		hecho <- smtp.SendMail(net.JoinHostPort(s.cfg.Host, s.cfg.Puerto), auth, remitente.Address, destinatarios, []byte(msg.String()))
 	}()
 	select {
 	case err := <-hecho:

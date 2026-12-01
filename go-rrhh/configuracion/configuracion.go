@@ -110,8 +110,10 @@ type Configuracion struct {
 	URLPlataformaValidacion                                     string
 	// Correo de exámenes médicos: cuenta SMTP propia y destinatario de la solicitud de atención (validación personal).
 	ExamenesHost, ExamenesPuerto, ExamenesUsuario, ExamenesClave, ExamenesDestinatario string
+	ExamenesCopias                                                                     []string
 	// SIES24Destinatario recibe el resultado del estudio de seguridad (CORREO_SIES24_SMTP_RECIPIENT); sale por la cuenta SMTP de exámenes.
 	SIES24Destinatario string
+	SIES24Copias       []string
 
 	// WhatsApp (API de nube de Meta): URL del número emisor, token y plantilla aprobada.
 	WhatsAppURL, WhatsAppToken, WhatsAppPlantilla string
@@ -236,6 +238,17 @@ func computrabajoDesactivado(valor string) bool {
 	return true
 }
 
+func copiasDesdeEntorno(prefijo string, cantidad int) []string {
+	var copias []string
+	for i := 1; i <= cantidad; i++ {
+		correo := strings.TrimSpace(os.Getenv(prefijo + strconv.Itoa(i)))
+		if correo != "" {
+			copias = append(copias, correo)
+		}
+	}
+	return copias
+}
+
 // lista parte una variable separada por comas y descarta los elementos vacíos.
 func lista(valor string) []string {
 	var res []string
@@ -339,8 +352,8 @@ func ritmoComputrabajo() RitmoComputrabajo {
 		UmbralConocidos: entero("RRHH_CT_UMBRAL_CONOCIDOS", 15, 1, 1000),
 		CategoriasCF:    lista(os.Getenv("RRHH_CT_CATEGORIAS_CF")),
 		// Mínimo 1 min: el enfriamiento no se puede apagar desde el .env.
-		Enfriamiento:      time.Duration(entero("RRHH_CT_ENFRIAMIENTO_MIN", 30, 1, 1440)) * time.Minute,
-		PausaCambioCuenta: time.Duration(entero("RRHH_CT_PAUSA_CAMBIO_CUENTA_SEG", 180, 0, 3600)) * time.Second,
+		Enfriamiento:          time.Duration(entero("RRHH_CT_ENFRIAMIENTO_MIN", 30, 1, 1440)) * time.Minute,
+		PausaCambioCuenta:     time.Duration(entero("RRHH_CT_PAUSA_CAMBIO_CUENTA_SEG", 180, 0, 3600)) * time.Second,
 		EsperaVerificacion:    time.Duration(entero("RRHH_CT_VERIFICACION_ESPERA_MIN", 5, 1, 60)) * time.Minute,
 		CaptchaAutomatico:     booleanoDefecto("RRHH_CT_CAPTCHA_AUTO", true),
 		ReanudacionAutomatica: booleanoDefecto("RRHH_CT_REANUDACION_AUTOMATICA", true),
@@ -417,7 +430,9 @@ func Cargar() (*Configuracion, error) {
 		ExamenesUsuario:         strings.TrimSpace(os.Getenv("CORREO_EXAMANES_MEDICOS_SMTP_USER")),
 		ExamenesClave:           os.Getenv("CORREO_EXAMANES_MEDICOS_SMTP_PASSWORD"),
 		ExamenesDestinatario:    strings.TrimSpace(os.Getenv("CORREO_EXAMANES_MEDICOS_SMTP_RECIPIENT")),
+		ExamenesCopias:          copiasDesdeEntorno("CORREO_EXAMANES_MEDICOS_SMTP_CC_", 4),
 		SIES24Destinatario:      strings.TrimSpace(os.Getenv("CORREO_SIES24_SMTP_RECIPIENT")),
+		SIES24Copias:            copiasDesdeEntorno("CORREO_SIES24_SMTP_CC_", 1),
 		WhatsAppURL:             strings.TrimSpace(os.Getenv("WHATSAPP_API_URL")),
 		WhatsAppToken:           strings.TrimSpace(os.Getenv("ACCESS_TOKEN_WHATSAPP")),
 		WhatsAppPlantilla: func() string {

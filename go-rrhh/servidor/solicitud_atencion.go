@@ -51,6 +51,7 @@ func (c *ControladorRRHH) mensajeAtencion(filas []filaAtencion) notificaciones.M
 	texto, cuerpoHTML := cuerpoSolicitudAtencion(filas)
 	return notificaciones.Mensaje{
 		Destino: c.cfg.ExamenesDestinatario,
+		Copias:  c.cfg.ExamenesCopias,
 		Asunto:  "Solicitud de atención a personas",
 		Cuerpo:  texto,
 		HTML:    cuerpoHTML,
