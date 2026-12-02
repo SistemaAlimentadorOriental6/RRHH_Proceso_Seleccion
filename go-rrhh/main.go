@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -37,6 +38,7 @@ func main() {
 	// Servidor HTTP (solo API REST)
 	modoWeb := flag.Bool("web", false, "Inicia el servidor de la API REST (vacantes, candidatos, ranking con IA)")
 	puertoWeb := flag.Int("puerto", 8080, "Puerto TCP de la API (predeterminado: 8080)")
+	diagnosticoCT := flag.Bool("diagnostico-computrabajo", false, "Inspecciona el entorno local o de producción para validar paridad con Computrabajo")
 
 	// Buzón de correo con hojas de vida (IMAP)
 	leerCorreo := flag.Bool("correo", false, "Lee el buzón de hojas de vida (CORREO_* del .env) y guarda las halladas en descargas/correo/")
@@ -74,6 +76,13 @@ func main() {
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+
+	if *diagnosticoCT {
+		diag := agentes.DiagnosticarEntornoComputrabajo(cfg)
+		salida, _ := json.MarshalIndent(diag, "", "  ")
+		fmt.Println(string(salida))
+		return
+	}
 
 	if *crearUsuario {
 		if !cfg.MySQLActivo() {

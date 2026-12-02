@@ -49,6 +49,12 @@ func modoHeadlessChrome(solicitaHeadless, visible, sinPantalla bool) bool {
 	return sinPantalla || (solicitaHeadless && !visible)
 }
 
+// debeOcultarVentanaFueraDePantalla decide si conviene mover la ventana de Chrome fuera del escritorio.
+// En Linux bajo xvfb la pantalla virtual ya es oculta: moverla a -2000,-2000 la saca del viewport y la oculta incluso en VNC.
+func debeOcultarVentanaFueraDePantalla(sistemaOperativo string, sinPantalla, visible bool) bool {
+	return !sinPantalla && !visible && sistemaOperativo != "linux"
+}
+
 // opcionesChrome devuelve las opciones base de Chrome compartidas por los scrapers, con el UA fijo
 // de siempre para no cambiar el comportamiento de OFAC, SIMIT, Procuraduría, etc.
 func opcionesChrome(headless bool, extra ...chromedp.ExecAllocatorOption) []chromedp.ExecAllocatorOption {

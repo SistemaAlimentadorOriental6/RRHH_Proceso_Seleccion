@@ -249,7 +249,11 @@ func (s *ServicioSincronizacion) ejecutarSincronizacion(contar bool) {
 		errFinal = err
 		return
 	}
-	if err := s.PersistirOfertas(context.WithoutCancel(s.baseCtx), ofertas, !s.puerta.ComputrabajoDesactivado()); err != nil {
+	marcarAusentes := !s.puerta.ComputrabajoDesactivado()
+	if verif, ok := s.puerta.(interface{ UltimaLecturaPortalCompleta() bool }); ok {
+		marcarAusentes = marcarAusentes && verif.UltimaLecturaPortalCompleta()
+	}
+	if err := s.PersistirOfertas(context.WithoutCancel(s.baseCtx), ofertas, marcarAusentes); err != nil {
 		log.Printf("[!] Error persistiendo catálogo de vacantes en MySQL: %v", err)
 		errFinal = err
 	}

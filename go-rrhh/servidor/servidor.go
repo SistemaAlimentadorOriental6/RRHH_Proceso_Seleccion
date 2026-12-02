@@ -203,6 +203,7 @@ func (s *ServidorWeb) rutas() http.Handler {
 	mux.HandleFunc("GET /api/v2/computrabajo/corridas", c.ManejarCorridasProgramadas)
 	mux.HandleFunc("GET /api/v2/computrabajo/cuentas", c.ManejarCuentasComputrabajo)
 	mux.HandleFunc("POST /api/v2/computrabajo/cuentas/{cuenta}/habilitar", c.ManejarHabilitarCuentaComputrabajo)
+	mux.HandleFunc("GET /api/v2/computrabajo/diagnostico", c.ManejarDiagnosticoComputrabajo)
 	mux.HandleFunc("POST /api/v2/vacantes/{id}/analisis", v2.ManejarIniciarAnalisisVacante)
 	mux.HandleFunc("POST /api/v2/grupos/{slug}/analisis", v2.ManejarIniciarAnalisisGrupo)
 	mux.HandleFunc("GET /api/v2/jobs", v2.ManejarListarJobs)

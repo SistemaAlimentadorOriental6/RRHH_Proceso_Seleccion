@@ -146,6 +146,10 @@ type Analizador struct {
 
 	mu  sync.Mutex
 	res ResumenAnalisis
+
+	muPortal       sync.Mutex
+	errPortal      error
+	cancelarPortal context.CancelFunc
 }
 
 // ConPersistencia hace que cada candidato, al terminar, se guarde también en la base de datos.
@@ -333,6 +337,27 @@ func (a *Analizador) contar(f func(*ResumenAnalisis)) ResumenAnalisis {
 	defer a.mu.Unlock()
 	f(&a.res)
 	return a.res
+}
+
+func (a *Analizador) registrarBloqueoPortal(err error) {
+	if err == nil {
+		return
+	}
+	a.muPortal.Lock()
+	if a.errPortal == nil {
+		a.errPortal = err
+	}
+	cancelar := a.cancelarPortal
+	a.muPortal.Unlock()
+	if cancelar != nil {
+		cancelar()
+	}
+}
+
+func (a *Analizador) bloqueoPortal() error {
+	a.muPortal.Lock()
+	defer a.muPortal.Unlock()
+	return a.errPortal
 }
 
 // ---- Etapas -------------------------------------------------------------------------------
@@ -545,6 +570,13 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 		previosPorClave[utilidades.ClaveFicha(u)] = p
 	}
 
+	ctxPortal, cancelarPortal := context.WithCancel(ctx)
+	defer cancelarPortal()
+	a.muPortal.Lock()
+	a.errPortal = nil
+	a.cancelarPortal = cancelarPortal
+	a.muPortal.Unlock()
+
 	vistos := make(map[string]bool)
 	var orden []string // las fichas en el orden del listado: de ahí salen los números de las personas
 	cola := make(chan turno, 4096)
@@ -560,7 +592,10 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 				if ctx.Err() != nil {
 					continue // vaciar la cola sin procesar
 				}
-				a.procesarSeguro(ctx, t.c, t.previoFallido, t.version, carpetaOferta, acum)
+				if a.bloqueoPortal() != nil && (t.previoFallido == nil || len(soloDigitos(t.previoFallido.Cedula)) < 6) {
+					continue // portal bloqueado: no marcar como fallidos a los candidatos pendientes de ficha
+				}
+				a.procesarSeguro(ctx, ctxPortal, t.c, t.previoFallido, t.version, carpetaOferta, acum)
 			}
 		}()
 	}
@@ -641,21 +676,22 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 		for k := range previosPorClave {
 			conocidas[k] = struct{}{}
 		}
-		errListado = inc.ObtenerCandidatosStreamIncremental(ctx, oferta.URLCandidatos, a.opts.Limite, conocidas, descubrir)
+		errListado = inc.ObtenerCandidatosStreamIncremental(ctxPortal, oferta.URLCandidatos, a.opts.Limite, conocidas, descubrir)
 	} else {
-		errListado = a.fuente.ObtenerCandidatosStream(ctx, oferta.URLCandidatos, a.opts.Limite, descubrir)
+		errListado = a.fuente.ObtenerCandidatosStream(ctxPortal, oferta.URLCandidatos, a.opts.Limite, descubrir)
 	}
 	close(cola)
 	close(colaPrevios)
 	wg.Wait()
 
+	errPortal := a.bloqueoPortal()
 	aMedias := errors.Is(errListado, agentes.ErrListadoIncompleto)
 	if aMedias {
 		// Lo leído ya se analizó; solo no sirve para saber quién se fue de la vacante.
 		fmt.Printf("[!] %s: el listado de postulados se leyó a medias; nadie se retira de la vacante esta vez\n", oferta.Titulo)
 		errListado = nil
 	}
-	listadoCompleto := errListado == nil && ctx.Err() == nil && !aMedias
+	listadoCompleto := errListado == nil && errPortal == nil && ctx.Err() == nil && !aMedias
 	if listadoCompleto && a.opts.Limite == 0 && a.opts.Solo == "" {
 		acum.conservarSoloVistos(vistos)
 		if a.persistencia != nil || a.gestorAus != nil {
@@ -672,6 +708,9 @@ func (a *Analizador) Analizar(ctx context.Context, oferta modelos.OfertaLaboral)
 	}
 	if ctx.Err() != nil {
 		return res, ctx.Err()
+	}
+	if errPortal != nil {
+		return res, errPortal
 	}
 	if errListado != nil {
 		return res, fmt.Errorf("error leyendo los postulados de la oferta: %w", errListado)
@@ -735,7 +774,7 @@ func (a *Analizador) motivoSinCache(c *modelos.Candidato) string {
 
 func (a *Analizador) cacheValido(c *modelos.Candidato) bool { return a.motivoSinCache(c) == "" }
 
-func (a *Analizador) procesarSeguro(ctx context.Context, c, previoFallido *modelos.Candidato, version int, carpetaOferta string, acum *acumuladorResultados) {
+func (a *Analizador) procesarSeguro(ctx, ctxPortal context.Context, c, previoFallido *modelos.Candidato, version int, carpetaOferta string, acum *acumuladorResultados) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.ErrorProceso = fmt.Sprintf("error inesperado: %v", r)
@@ -744,7 +783,7 @@ func (a *Analizador) procesarSeguro(ctx context.Context, c, previoFallido *model
 			a.cerrarCandidato(c, carpetaOferta, acum)
 		}
 	}()
-	a.procesar(ctx, c, previoFallido, version, carpetaOferta, acum)
+	a.procesar(ctx, ctxPortal, c, previoFallido, version, carpetaOferta, acum)
 }
 
 func copiarEstadoPrevioParaReintento(destino, previo *modelos.Candidato) {
@@ -804,7 +843,7 @@ func copiarEstadoPrevioParaReintento(destino, previo *modelos.Candidato) {
 }
 
 // procesar analiza a un candidato con las reglas de version (0 = las vigentes al empezar).
-func (a *Analizador) procesar(ctx context.Context, c, previoFallido *modelos.Candidato, version int, carpetaOferta string, acum *acumuladorResultados) {
+func (a *Analizador) procesar(ctx, ctxPortal context.Context, c, previoFallido *modelos.Candidato, version int, carpetaOferta string, acum *acumuladorResultados) {
 	if previoFallido != nil {
 		copiarEstadoPrevioParaReintento(c, previoFallido)
 	}
@@ -831,18 +870,33 @@ func (a *Analizador) procesar(ctx context.Context, c, previoFallido *modelos.Can
 	if previoFallido != nil && len(soloDigitos(c.Cedula)) >= 6 {
 		a.etapa(c, "perfil", estadoOK, fmt.Sprintf("Cédula %s · reutilizado", c.Cedula), 0)
 	} else {
+		if a.bloqueoPortal() != nil {
+			return
+		}
 		a.etapa(c, "perfil", estadoIniciada, "", 0)
-		liberar := adquirirCupo(ctx, a.semPerfil)
+		liberar := adquirirCupo(ctxPortal, a.semPerfil)
 		if liberar == nil {
 			return
 		}
+		if a.bloqueoPortal() != nil {
+			liberar()
+			return
+		}
 		t0 := time.Now()
-		err := a.fuente.ExtraerDetalleCandidato(ctx, c, carpetaCandidato)
+		err := a.fuente.ExtraerDetalleCandidato(ctxPortal, c, carpetaCandidato)
 		liberar()
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
+			if agentes.EsErrorBloqueoPortal(err) {
+				a.registrarBloqueoPortal(err)
+				a.etapa(c, "perfil", estadoError, err.Error(), time.Since(t0))
+				return
+			}
+			if a.bloqueoPortal() != nil {
+				return
+			}
 			c.ErrorProceso = "no se pudo leer el perfil en Computrabajo"
 			c.TipoErrorProceso = modelos.TipoErrorTransitorio
 			a.etapa(c, "perfil", estadoError, err.Error(), time.Since(t0))

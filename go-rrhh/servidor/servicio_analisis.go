@@ -873,7 +873,7 @@ func (s *ServicioAnalisis) ejecutarTrabajo(ctx context.Context, job *trabajoEnVi
 
 		job.terminar(estadoFinal, resumen, errMsg)
 		s.avisarCambioJob(job.id, oferta.ID, oferta.Titulo, estadoFinal)
-		s.avanzarColaGrupoSiAplica(job.id, estadoFinal, errMsg)
+		s.avanzarColaGrupoSiAplica(job.id, cuentaPortal(oferta), estadoFinal, errMsg)
 	}
 
 	defer func() {
@@ -1054,17 +1054,41 @@ func (s *ServicioAnalisis) cerrarNavegadorEnReposo() {
 	}
 }
 
-func (s *ServicioAnalisis) avanzarColaGrupoSiAplica(jobTerminadoID, estadoFinal, errMsg string) {
+func (s *ServicioAnalisis) avanzarColaGrupoSiAplica(jobTerminadoID string, cuentaTerminada int, estadoFinal, errMsg string) {
 	s.mu.Lock()
 	if s.jobActualID == jobTerminadoID {
 		s.jobActualID = ""
 	}
 	cola := s.colaGrupo
-	bloqueoGlobal := alertaAfectaTodasLasCuentas(bloqueoPortalEn(nil, errMsg))
+	alerta := bloqueoPortalEn(nil, errMsg)
+	bloqueoGlobal := alertaAfectaTodasLasCuentas(alerta)
 	if cola == nil || cola.cancelada || estadoFinal == jobCancelado || bloqueoGlobal || s.baseCtx.Err() != nil || len(cola.pendientes) == 0 {
 		s.colaGrupo = nil
 		s.mu.Unlock()
 		return
+	}
+	// Si una cuenta específica fue detenida (Account/Used o verificación), omitimos las vacantes
+	// restantes de esa misma cuenta y seguimos con las demás cuentas activas del grupo.
+	if alerta != nil && cuentaTerminada >= 0 {
+		filtradas := cola.pendientes[:0]
+		omitidas := 0
+		for _, o := range cola.pendientes {
+			if cuentaPortal(o) == cuentaTerminada {
+				omitidas++
+				continue
+			}
+			filtradas = append(filtradas, o)
+		}
+		cola.pendientes = filtradas
+		if omitidas > 0 {
+			log.Printf("[!] Grupo %q: se omiten %d vacante(s) pendiente(s) de la cuenta %d por alerta del portal; continúan las demás cuentas",
+				cola.slug, omitidas, cuentaTerminada+1)
+		}
+		if len(cola.pendientes) == 0 {
+			s.colaGrupo = nil
+			s.mu.Unlock()
+			return
+		}
 	}
 	siguiente := cola.pendientes[0]
 	cola.pendientes = cola.pendientes[1:]

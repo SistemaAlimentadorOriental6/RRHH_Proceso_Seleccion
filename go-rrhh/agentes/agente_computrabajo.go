@@ -210,15 +210,64 @@ func cabecerasHTTP(h network.Headers) http.Header {
 	return res
 }
 
+// comandoCoincidePerfil comprueba que una línea de comando de Chrome pertenezca exactamente a dirPerfil
+// sin confundir prefijos como "perfil_computrabajo" con "perfil_computrabajo_2".
+func comandoCoincidePerfil(lineaComando, dirPerfil string) bool {
+	dirLimpio := strings.TrimRight(filepath.Clean(dirPerfil), `/\`)
+	if dirLimpio == "" || dirLimpio == "." {
+		return false
+	}
+	objetivo := strings.ToLower(strings.ReplaceAll(dirLimpio, `\`, `/`))
+	cmd := strings.ToLower(strings.ReplaceAll(lineaComando, `\`, `/`))
+	for idx := 0; idx < len(cmd); {
+		pos := strings.Index(cmd[idx:], objetivo)
+		if pos < 0 {
+			return false
+		}
+		fin := idx + pos + len(objetivo)
+		if fin == len(cmd) {
+			return true
+		}
+		sig := cmd[fin]
+		if sig == ' ' || sig == '"' || sig == '\'' || sig == '/' || sig == '\t' || sig == '\x00' {
+			return true
+		}
+		idx = fin
+	}
+	return false
+}
+
 // limpiarLocksPerfil elimina candados residuales y procesos huérfanos que impiden el arranque de Chrome.
 func limpiarLocksPerfil(dirPerfil string) {
-	// En Windows, terminar cualquier proceso de Chrome huérfano asociado exclusivamente a este directorio de perfil
-	if runtime.GOOS == "windows" {
-		dirBase := filepath.Base(dirPerfil)
-		scriptPowershell := fmt.Sprintf(`Get-CimInstance Win32_Process -Filter "name = 'chrome.exe'" | Where-Object { $_.CommandLine -like "*%s*" } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`, dirBase)
+	rutaAbs, err := filepath.Abs(dirPerfil)
+	if err != nil {
+		rutaAbs = dirPerfil
+	}
+	switch runtime.GOOS {
+	case "windows":
+		rutaEscapada := strings.ReplaceAll(rutaAbs, "'", "''")
+		scriptPowershell := fmt.Sprintf(`$target = '%s'.TrimEnd('\','/'); Get-CimInstance Win32_Process -Filter "name = 'chrome.exe'" | Where-Object { $cl = $_.CommandLine; $cl -and ($cl -match ([regex]::Escape($target) + '(?=$|["''\s\\\/])')) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`, rutaEscapada)
 		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", scriptPowershell)
 		_ = cmd.Run()
 		time.Sleep(300 * time.Millisecond)
+	case "linux":
+		// En Linux, terminar solo procesos chrome/chromium huérfanos con este --user-data-dir exacto.
+		if salidas, err := exec.Command("ps", "-eo", "pid=,args=").Output(); err == nil {
+			for _, linea := range strings.Split(string(salidas), "\n") {
+				campos := strings.Fields(linea)
+				if len(campos) < 2 {
+					continue
+				}
+				cmdline := strings.Join(campos[1:], " ")
+				cmdMin := strings.ToLower(cmdline)
+				if (!strings.Contains(cmdMin, "chrome") && !strings.Contains(cmdMin, "chromium")) ||
+					!comandoCoincidePerfil(cmdline, rutaAbs) {
+					continue
+				}
+				_ = exec.Command("kill", "-TERM", campos[0]).Run()
+			}
+			time.Sleep(400 * time.Millisecond)
+		}
 	}
 
 	archivosLock := []string{
@@ -264,10 +313,12 @@ func (a *AgenteComputrabajo) crearSesionLocked() {
 
 // lanzarChromeLocked abre el allocator y el navegador con el perfil persistente. Requiere a.mu tomado.
 func (a *AgenteComputrabajo) lanzarChromeLocked() error {
+	if a.cfg != nil && strings.TrimSpace(a.cfg.DirectorioPerfilCP) != "" {
+		_ = os.MkdirAll(a.cfg.DirectorioPerfilCP, 0o755)
+	}
 	sinPantalla := sinPantallaGrafica()
 	extra := []chromedp.ExecAllocatorOption{chromedp.UserDataDir(a.cfg.DirectorioPerfilCP)}
-	if !sinPantalla && !chromeVisible() {
-		// Ventana real fuera de pantalla (como ADRES) cuando hay servidor gráfico o escritorio disponible.
+	if debeOcultarVentanaFueraDePantalla(runtime.GOOS, sinPantalla, chromeVisible()) {
 		extra = append(extra, chromedp.Flag("window-position", "-2000,-2000"))
 	}
 	if sinPantalla {
@@ -452,6 +503,36 @@ func (a *AgenteComputrabajo) invalidarSiErrorPortal(err error) {
 	}
 }
 
+// estaEnPanelOfertas indica si la pestaña ses ya tiene cargado el panel de ofertas con sesión vigente,
+// evitando una recarga redundante justo después de AsegurarAutenticacion.
+func (a *AgenteComputrabajo) estaEnPanelOfertas(ses context.Context) bool {
+	if a.cfg == nil {
+		return false
+	}
+	a.mu.Lock()
+	reciente := !a.verificadaEn.IsZero() && time.Since(a.verificadaEn) < ttlVerificacionSesion
+	a.mu.Unlock()
+	if !reciente {
+		return false
+	}
+	destino, err := url.Parse(a.cfg.URLOfertas)
+	if err != nil || destino.Host == "" {
+		return false
+	}
+	var actual string
+	cctx, cancelar := context.WithTimeout(ses, 3*time.Second)
+	defer cancelar()
+	if err := chromedp.Run(cctx, chromedp.Location(&actual)); err != nil {
+		return false
+	}
+	u, err := url.Parse(actual)
+	if err != nil {
+		return false
+	}
+	ruta := func(p string) string { return strings.TrimRight(strings.ToLower(p), "/") }
+	return u.Scheme == destino.Scheme && strings.EqualFold(u.Host, destino.Host) && ruta(u.Path) == ruta(destino.Path)
+}
+
 // ObtenerOfertasActivas extrae la lista de ofertas vigentes en la plataforma.
 func (a *AgenteComputrabajo) ObtenerOfertasActivas(ctx context.Context) ([]modelos.OfertaLaboral, error) {
 	scriptExtraerOfertas := `
@@ -507,20 +588,26 @@ func (a *AgenteComputrabajo) ObtenerOfertasActivas(ctx context.Context) ([]model
 		modelos.OfertaLaboral
 		Inscritos *int `json:"inscritos"`
 	}
-	err := reintentar(ctx, 2, 2*time.Second, func(int) error {
+	err := reintentar(ctx, 2, 2*time.Second, func(intento int) error {
 		observacion, cancelar := context.WithCancel(ses)
 		defer cancelar()
 		detener := context.AfterFunc(ctx, cancelar)
 		defer detener()
-		if err := a.navegar(observacion, a.cfg.URLOfertas); err != nil {
-			return err
-		}
-		login, err := a.esperarPanel(observacion, true)
-		if err != nil {
-			return err
-		}
-		if login {
-			return a.verificarPagina(observacion)
+
+		// Si AsegurarAutenticacion acaba de aterrizar en /Company/Offers con el listado ya cargado,
+		// reutilizamos el DOM actual en lugar de disparar una recarga redundante al portal.
+		yaEnOfertas := intento == 1 && a.estaEnPanelOfertas(observacion)
+		if !yaEnOfertas {
+			if err := a.navegar(observacion, a.cfg.URLOfertas); err != nil {
+				return err
+			}
+			login, err := a.esperarPanel(observacion, true)
+			if err != nil {
+				return err
+			}
+			if login {
+				return a.verificarPagina(observacion)
+			}
 		}
 		esperarCondicion(observacion, `document.querySelectorAll('article.listacheckbox').length > 0`, 15*time.Second, 400*time.Millisecond)
 		if err := a.verificarPagina(observacion); err != nil {
@@ -615,6 +702,15 @@ func (a *AgenteComputrabajo) ObtenerCandidatosStreamIncremental(ctx context.Cont
 		umbralParar: a.ritmo.UmbralConocidosConsecutivos,
 	}
 	candidatos, incompleto, err := a.obtenerCandidatos(ctx, ctxTimeout, urlCandidatos, limite, false, alDescubrir, opciones)
+	// Si la sesión expiró antes de leer la primera página (p. ej. TTL de verificación aún activo),
+	// reautenticamos una vez y repetimos el listado en lugar de abortar la vacante.
+	if errors.Is(err, ErrSesionExpirada) && len(candidatos) == 0 && !a.cortacircuitos.Abierto() {
+		a.invalidarVerificacion()
+		if errAuth := a.AsegurarAutenticacion(ctx); errAuth != nil {
+			return errAuth
+		}
+		candidatos, incompleto, err = a.obtenerCandidatos(ctx, ctxTimeout, urlCandidatos, limite, false, alDescubrir, opciones)
+	}
 	if err == nil && (incompleto || len(candidatos) == 0) {
 		return ErrListadoIncompleto
 	}
@@ -1282,8 +1378,17 @@ func (a *AgenteComputrabajo) ExtraerDetalleCandidato(ctx context.Context, c *mod
 	nombreLimpio := LimpiarNombre(c.Nombre)
 
 	var ficha *fichaCandidato
+	reautenticado := false
 	err := reintentar(ctx, 2, 3*time.Second, func(int) error {
 		f, err := a.cargarFicha(ctx, c.URLDetalle, carpetaCandidato, nombreLimpio)
+		if errors.Is(err, ErrSesionExpirada) && !reautenticado && !a.cortacircuitos.Abierto() {
+			reautenticado = true
+			a.invalidarVerificacion()
+			if errAuth := a.AsegurarAutenticacion(ctx); errAuth != nil {
+				return permanente(errAuth)
+			}
+			f, err = a.cargarFicha(ctx, c.URLDetalle, carpetaCandidato, nombreLimpio)
+		}
 		if esErrorPortal(err) {
 			return permanente(err)
 		}

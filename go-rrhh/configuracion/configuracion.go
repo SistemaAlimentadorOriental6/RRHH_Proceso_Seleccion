@@ -355,7 +355,7 @@ func ritmoComputrabajo() RitmoComputrabajo {
 		Enfriamiento:          time.Duration(entero("RRHH_CT_ENFRIAMIENTO_MIN", 30, 1, 1440)) * time.Minute,
 		PausaCambioCuenta:     time.Duration(entero("RRHH_CT_PAUSA_CAMBIO_CUENTA_SEG", 180, 0, 3600)) * time.Second,
 		EsperaVerificacion:    time.Duration(entero("RRHH_CT_VERIFICACION_ESPERA_MIN", 5, 1, 60)) * time.Minute,
-		CaptchaAutomatico:     booleanoDefecto("RRHH_CT_CAPTCHA_AUTO", true),
+		CaptchaAutomatico:     booleanoDefecto("RRHH_CT_CAPTCHA_AUTO", false),
 		ReanudacionAutomatica: booleanoDefecto("RRHH_CT_REANUDACION_AUTOMATICA", true),
 		ReanudacionMax:        entero("RRHH_CT_REANUDACION_MAX", 2, 0, 10),
 		AlertaCorreo:          lista(os.Getenv("RRHH_CT_ALERTA_CORREO")),

@@ -35,3 +35,38 @@ func TestModoHeadlessChromeYDisplay(t *testing.T) {
 		}
 	}
 }
+
+func TestDebeOcultarVentanaFueraDePantalla(t *testing.T) {
+	casos := []struct {
+		nombre      string
+		so          string
+		sinPantalla bool
+		visible     bool
+		esperado    bool
+	}{
+		{"linux con xvfb y visible=false mantiene ventana dentro del viewport", "linux", false, false, false},
+		{"linux sin pantalla no oculta porque va headless", "linux", true, false, false},
+		{"windows con visible=false oculta ventana fuera de pantalla", "windows", false, false, true},
+		{"windows con visible=true deja ventana visible", "windows", false, true, false},
+	}
+	for _, c := range casos {
+		if got := debeOcultarVentanaFueraDePantalla(c.so, c.sinPantalla, c.visible); got != c.esperado {
+			t.Errorf("%s: got=%v, quería %v", c.nombre, got, c.esperado)
+		}
+	}
+}
+
+func TestComandoCoincidePerfilExacto(t *testing.T) {
+	if !comandoCoincidePerfil(`chrome.exe --user-data-dir="C:\app\perfil_computrabajo" --lang=es-CO`, `C:\app\perfil_computrabajo`) {
+		t.Error("debía coincidir con la ruta exacta entre comillas")
+	}
+	if comandoCoincidePerfil(`chrome.exe --user-data-dir="C:\app\perfil_computrabajo_2" --lang=es-CO`, `C:\app\perfil_computrabajo`) {
+		t.Error("no debía confundir perfil_computrabajo con perfil_computrabajo_2")
+	}
+	if !comandoCoincidePerfil(`/usr/bin/google-chrome --user-data-dir=/var/www/go-rrhh/perfil_computrabajo --no-sandbox`, `/var/www/go-rrhh/perfil_computrabajo`) {
+		t.Error("debía coincidir en formato Linux")
+	}
+	if comandoCoincidePerfil(`/usr/bin/google-chrome --user-data-dir=/var/www/go-rrhh/perfil_computrabajo_2`, `/var/www/go-rrhh/perfil_computrabajo`) {
+		t.Error("en Linux no debía confundir perfil_computrabajo con perfil_computrabajo_2")
+	}
+}

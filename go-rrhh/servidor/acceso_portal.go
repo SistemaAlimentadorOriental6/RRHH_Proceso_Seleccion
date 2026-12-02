@@ -223,8 +223,10 @@ func (c *ControladorRRHH) AlertaPortal(cuenta int) error {
 }
 
 // erroresBloqueoPortal son las señales del portal tras las que no se sigue navegando en la corrida.
+// Las causas específicas van antes que ErrCortacircuitosAbierto para no perder la clasificación
+// (restricción global 429/403 vs. incidente propio de una cuenta) cuando el error llega envuelto o en texto.
 var erroresBloqueoPortal = []error{
-	agentes.ErrCortacircuitosAbierto, agentes.ErrCuentaEnUso, agentes.ErrPortalRestringido, agentes.ErrDesafioVerificacion,
+	agentes.ErrPortalRestringido, agentes.ErrCuentaEnUso, agentes.ErrDesafioVerificacion, agentes.ErrCortacircuitosAbierto,
 }
 
 // bloqueoPortalEn reconoce una señal de bloqueo en un error o, si el error ya se volvió texto (el

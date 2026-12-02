@@ -93,9 +93,10 @@ type ControladorRRHH struct {
 	muCuentas sync.Mutex
 	cuentasCT []seguimientoCuenta
 	// politica decide cuándo se entra a Computrabajo; ejecucionProgramada la marca el planificador.
-	politica            PoliticaAccesoPortal
-	ejecucionProgramada atomic.Bool
-	corridas            RepositorioCorridasProgramadas // nil sin base de datos
+	politica                    PoliticaAccesoPortal
+	ejecucionProgramada         atomic.Bool
+	ultimaLecturaPortalCompleta atomic.Bool
+	corridas                    RepositorioCorridasProgramadas // nil sin base de datos
 	lectorCorridas      LectorCorridasProgramadas
 	refrescos           sync.WaitGroup // tareas de fondo en curso (Detener las espera)
 

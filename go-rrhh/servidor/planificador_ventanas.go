@@ -516,9 +516,10 @@ func (e *EjecutorBarridoComputrabajo) alerta(cuenta int, err error, mensaje stri
 	return fmt.Errorf("%s: %w", e.portal.MensajeAlertaCuenta(cuenta, a), a)
 }
 
-// alertaAfectaTodasLasCuentas distingue bloqueos por IP/portal (429/403/desafío) de una sesión ocupada por cuenta.
+// alertaAfectaTodasLasCuentas distingue bloqueos por IP/tasa (HTTP 429/403 o expulsiones repetidas)
+// de incidentes propios de una cuenta (Account/Used o verificación reCAPTCHA en un perfil específico).
 func alertaAfectaTodasLasCuentas(alerta error) bool {
-	return alerta != nil && !errors.Is(alerta, agentes.ErrCuentaEnUso)
+	return alerta != nil && errors.Is(alerta, agentes.ErrPortalRestringido)
 }
 
 // IniciarPlanificadorVentanas arranca el barrido programado de Computrabajo (08:00, 12:00 y 17:00 L-V).

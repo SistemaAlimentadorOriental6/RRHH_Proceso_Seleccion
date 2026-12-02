@@ -59,7 +59,7 @@ func ConfiguracionRitmoPorDefecto() ConfiguracionRitmoComputrabajo {
 		PausaEntreFichas:   RangoPausa{Min: 3 * time.Second, Max: 6500 * time.Millisecond},
 		PausaEntreVacantes: RangoPausa{Min: 6 * time.Second, Max: 12 * time.Second},
 		PausaEntreCargas:   RangoPausa{Min: 900 * time.Millisecond, Max: 2200 * time.Millisecond},
-		CaptchaAutomatico: true,
+		CaptchaAutomatico:  false,
 	}
 }
 
@@ -415,7 +415,16 @@ func parsearRetryAfter(valor string, ahora time.Time) time.Time {
 	return time.Time{}
 }
 
+// EsErrorBloqueoPortal indica si err corresponde a una detención del portal (cortacircuitos, cuenta en uso,
+// restricción HTTP 429/403 o verificación requerida) que debe frenar la corrida actual sin reintentos.
+func EsErrorBloqueoPortal(err error) bool {
+	return errors.Is(err, ErrCortacircuitosAbierto) ||
+		errors.Is(err, ErrCuentaEnUso) ||
+		errors.Is(err, ErrPortalRestringido) ||
+		errors.Is(err, ErrDesafioVerificacion)
+}
+
 // esErrorPortal indica errores que deben cortar el recorrido sin reintentos ni páginas siguientes.
 func esErrorPortal(err error) bool {
-	return errors.Is(err, ErrCortacircuitosAbierto) || errors.Is(err, ErrSesionExpirada)
+	return EsErrorBloqueoPortal(err) || errors.Is(err, ErrSesionExpirada)
 }

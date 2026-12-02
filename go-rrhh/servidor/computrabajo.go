@@ -135,10 +135,12 @@ func (c *ControladorRRHH) consultarVacantesConNavegadorAviso(ctx context.Context
 	vistas := map[string]bool{}
 	var errUltimo error
 	respondieron := 0
-	for cuenta := 0; cuenta < max(c.numCuentas, 1); cuenta++ {
+	totalCuentas := max(c.numCuentas, 1)
+	for cuenta := 0; cuenta < totalCuentas; cuenta++ {
 		resultado, err := c.consultarCuentaAviso(ctx, cuenta, contar, vistas, alContar)
 		if ctx.Err() != nil {
 			c.descartarFuenteComputrabajo()
+			c.ultimaLecturaPortalCompleta.Store(false)
 			return nil, ctx.Err()
 		}
 		if err != nil {
@@ -148,7 +150,16 @@ func (c *ControladorRRHH) consultarVacantesConNavegadorAviso(ctx context.Context
 		}
 		respondieron++
 		todas = append(todas, resultado...)
+		// Persistimos cada cuenta en cuanto responde (sin marcar ausentes) para no perder sus URLs
+		// si una cuenta posterior falla o el servidor se reinicia durante la pausa entre cuentas.
+		if c.servicioSincronizacion != nil && c.sincDB != nil && len(resultado) > 0 {
+			if err := c.servicioSincronizacion.PersistirOfertas(context.WithoutCancel(c.base), resultado, false); err != nil {
+				log.Printf("[!] No se pudo persistir el catálogo parcial de la cuenta %d en MySQL: %v", cuenta+1, err)
+			}
+		}
 	}
+	completa := respondieron == totalCuentas
+	c.ultimaLecturaPortalCompleta.Store(completa)
 	if respondieron == 0 {
 		return nil, errUltimo
 	}
@@ -157,7 +168,8 @@ func (c *ControladorRRHH) consultarVacantesConNavegadorAviso(ctx context.Context
 		todas = append(todas, *v)
 	}
 	if c.servicioSincronizacion != nil && c.sincDB != nil {
-		if err := c.servicioSincronizacion.PersistirOfertas(context.WithoutCancel(c.base), todas, true); err != nil {
+		// Solo marcamos como inactivas las ausentes si respondieron TODAS las cuentas configuradas.
+		if err := c.servicioSincronizacion.PersistirOfertas(context.WithoutCancel(c.base), todas, completa); err != nil {
 			log.Printf("[!] No se pudo persistir el catálogo en MySQL: %v", err)
 		}
 	}
@@ -207,6 +219,13 @@ func (c *ControladorRRHH) consultarCuentaAviso(ctx context.Context, cuenta int, 
 	}
 	defer c.marcarUsoCuenta(cuenta) // la sincronización pasa a la otra cuenta sin soltar el navegador
 	fuente := c.fuenteComputrabajo(cuenta)
+	// Autenticar primero evita redirecciones redundantes (/Company/Offers -> /Login -> /Company/Offers).
+	if err := fuente.AsegurarAutenticacion(ctx); err != nil {
+		if bloqueoPortalEn(err, "") == nil {
+			c.descartarFuenteComputrabajo()
+		}
+		return nil, err
+	}
 	ofertas, err := fuente.ObtenerOfertasActivas(ctx)
 	if errors.Is(err, agentes.ErrSesionExpirada) {
 		if err = fuente.AsegurarAutenticacion(ctx); err == nil {
@@ -516,6 +535,11 @@ func (c *ControladorRRHH) ComputrabajoDesactivado() bool {
 // LeerVacantesPortal obtiene las vacantes activas y sus conteos serializando con semComputrabajo.
 func (c *ControladorRRHH) LeerVacantesPortal(ctx context.Context, contar bool, alContar func(id string, total *int, estado, errMsg string)) ([]ofertaConConteo, error) {
 	return c.consultarVacantesConAviso(ctx, contar, alContar)
+}
+
+// UltimaLecturaPortalCompleta indica si la última lectura de vacantes del portal obtuvo respuesta de todas las cuentas.
+func (c *ControladorRRHH) UltimaLecturaPortalCompleta() bool {
+	return c.ultimaLecturaPortalCompleta.Load()
 }
 
 // LeerVacanteCorreo retorna el conteo actual del buzón de correo.
