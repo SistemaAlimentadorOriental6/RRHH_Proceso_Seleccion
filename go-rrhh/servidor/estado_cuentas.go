@@ -41,6 +41,7 @@ type seguimientoCuenta struct {
 	reintentos  int
 	apertura    time.Time // última vez que se abrió el cortacircuitos: identifica el incidente
 	agotada     bool      // ya no se reanuda sola
+	reanudaEn   time.Time // cuándo se relanza sola una cuenta en uso (no tiene enfriamiento propio)
 }
 
 // clasificarCuenta decide el estado visible a partir del cortacircuitos y del seguimiento.
@@ -63,6 +64,10 @@ func (c *ControladorRRHH) estadoCuenta(cuenta int) EstadoCuentaPortal {
 	cc := c.cortacircuitosCT[cuenta]
 	motivo := cc.Motivo()
 	hasta := cc.EnfriamientoHasta(c.cfg.RitmoCT.Enfriamiento)
+	// La cuenta en uso no enfría, pero se reintenta sola: se muestra como espera con hora de reanudación.
+	if hasta.IsZero() && errors.Is(motivo, agentes.ErrCuentaEnUso) && !s.agotada && c.ahora().Before(s.reanudaEn) {
+		hasta = s.reanudaEn
+	}
 	e := EstadoCuentaPortal{
 		Cuenta: cuenta + 1, Usuario: c.usuarioCuenta(cuenta),
 		Estado:     clasificarCuenta(s.verificando, motivo, !hasta.IsZero(), s.agotada),
@@ -106,10 +111,13 @@ func (c *ControladorRRHH) alAbrirCuenta(cuenta int, motivo error) {
 		s.reintentos, s.agotada = 0, false
 	}
 	s.apertura = ahora
-	// La cuenta en uso no enfría: depende de que alguien cierre la otra sesión.
-	auto := r.ReanudacionAutomatica && !errors.Is(motivo, agentes.ErrCuentaEnUso) && !s.agotada && s.reintentos < r.ReanudacionMax
+	// Una cuenta en uso (otra sesión abierta) también se reintenta sola, tras esperar el enfriamiento.
+	auto := r.ReanudacionAutomatica && !s.agotada && s.reintentos < r.ReanudacionMax
 	if auto {
 		s.reintentos++
+		if errors.Is(motivo, agentes.ErrCuentaEnUso) {
+			s.reanudaEn = ahora.Add(r.Enfriamiento)
+		}
 	} else {
 		s.agotada = true
 	}
@@ -138,10 +146,14 @@ func (c *ControladorRRHH) reanudarTrasEnfriamiento(cuenta int, apertura time.Tim
 		defer c.muCuentas.Unlock()
 		return c.cuentasCT[cuenta].apertura.Equal(apertura) && cc.Motivo() != nil
 	}
+	espera := time.Duration(0)
 	if hasta := cc.EnfriamientoHasta(c.cfg.RitmoCT.Enfriamiento); !hasta.IsZero() {
-		if !esperarReal(c.base, hasta.Sub(c.ahora())+time.Second) {
-			return
-		}
+		espera = hasta.Sub(c.ahora())
+	} else if errors.Is(cc.Motivo(), agentes.ErrCuentaEnUso) {
+		espera = c.cfg.RitmoCT.Enfriamiento
+	}
+	if espera > 0 && !esperarReal(c.base, espera+time.Second) {
+		return
 	}
 	// Si otro análisis ocupa el servicio (correo, corrida programada) se le da hasta 30 min.
 	for intento := 0; intento < 30 && vigente(); intento++ {

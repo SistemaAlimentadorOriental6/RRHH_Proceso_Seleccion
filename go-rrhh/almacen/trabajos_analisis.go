@@ -149,7 +149,7 @@ func (a *Almacen) ActualizarEstadoTrabajoAnalisis(ctx context.Context, trabajoID
 func (a *Almacen) ObtenerTrabajoAnalisis(ctx context.Context, trabajoID string) (*modelos.TrabajoAnalisis, error) {
 	id, err := idBytes(trabajoID)
 	if err != nil {
-		return nil, err
+		return nil, nil // no es un UUID: no hay trabajo guardado con ese id (p. ej. el job local del correo)
 	}
 	t, ok, err := leerTrabajoPorCondicion(ctx, a.db, `t.id = ? AND t.tipo = ?`, id, tipoAnalisisVacante)
 	if err != nil {
@@ -195,7 +195,7 @@ func (a *Almacen) ListarTrabajosAnalisis(ctx context.Context, estado string, lim
 func (a *Almacen) SolicitarCancelacionTrabajo(ctx context.Context, trabajoID string) (encontrado bool, yaTerminado bool, err error) {
 	id, err := idBytes(trabajoID)
 	if err != nil {
-		return false, false, err
+		return false, false, nil
 	}
 	err = a.enTx(ctx, func(tx *sql.Tx) error {
 		var estado string

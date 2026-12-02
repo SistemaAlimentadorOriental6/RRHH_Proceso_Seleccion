@@ -188,6 +188,8 @@ export interface CandidatoApi {
   identidad_estable?: string;
   postulacion_id?: string;
   persona_id?: string;
+  /** Marca del usuario actual: ya revisó a esta persona. */
+  visto?: boolean;
   oferta_id?: string;
   oferta_titulo?: string;
   origen?: 'computrabajo' | 'correo' | 'carpeta';
@@ -295,6 +297,8 @@ export interface CandidatoEnVivo {
   terminadoEn: number | null;
 }
 
+export type FiltroVisto = 'todos' | 'no_vistos' | 'vistos';
+
 export interface ConsultaCandidatosParams {
   filtro?: FiltroCandidatos;
   deduplicar_persona?: boolean;
@@ -303,6 +307,7 @@ export interface ConsultaCandidatosParams {
   limite?: number;
   offset?: number;
   incluir_cv?: boolean;
+  visto?: FiltroVisto;
 }
 
 export interface PaginaCandidatosRespuesta {

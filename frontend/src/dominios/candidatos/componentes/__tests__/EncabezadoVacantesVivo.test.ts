@@ -100,8 +100,6 @@ describe("EncabezadoVacantesVivo", () => {
         },
       });
 
-      expect(screen.getByText("Cortes 08:00 · 12:00 · 17:00")).toBeTruthy();
-      expect(screen.queryByText("Computrabajo en vivo")).toBeNull();
       expect(screen.getByText("Hoy 08:02 · hace 3 h")).toBeTruthy();
       expect(screen.getByText("Hoy 12:00 · en 25 min")).toBeTruthy();
       expect(screen.queryByText("Ventana en curso")).toBeNull();

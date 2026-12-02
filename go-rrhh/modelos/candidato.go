@@ -65,6 +65,7 @@ type Candidato struct {
 	IdentidadEstable          string                   `json:"identidad_estable,omitempty"`
 	PostulacionID             string                   `json:"postulacion_id,omitempty"`
 	PersonaID                 string                   `json:"persona_id,omitempty"`
+	Visto                     bool                     `json:"visto"`
 	OfertaID                  string                   `json:"oferta_id,omitempty"`
 	OfertaTitulo              string                   `json:"oferta_titulo,omitempty"`
 	Origen                    string                   `json:"origen,omitempty"`

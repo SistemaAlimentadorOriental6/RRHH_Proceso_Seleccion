@@ -93,6 +93,8 @@ type ConsultaCandidatos struct {
 	Limite            int
 	Offset            int
 	IncluirCV         bool
+	Visto             string // "" | todos | no_vistos | vistos (según las marcas de UsuarioID)
+	UsuarioID         string // quien consulta; "" = sin marcas
 }
 
 // AlcanceCatalogo describe la vacante o grupo consultado.

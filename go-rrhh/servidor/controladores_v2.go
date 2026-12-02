@@ -117,7 +117,7 @@ func parsearBooleanoQuery(valor string, defecto bool) (bool, error) {
 	}
 }
 
-func parsearConsultaCandidatos(r *http.Request, deduplicarDefecto bool) (modelos.ConsultaCandidatos, error) {
+func parsearConsultaCandidatos(r *http.Request, deduplicarDefecto bool, usuario string) (modelos.ConsultaCandidatos, error) {
 	q := r.URL.Query()
 	dedup, err := parsearBooleanoQuery(q.Get("deduplicar_persona"), deduplicarDefecto)
 	if err != nil {
@@ -154,6 +154,8 @@ func parsearConsultaCandidatos(r *http.Request, deduplicarDefecto bool) (modelos
 		Limite:            limite,
 		Offset:            offset,
 		IncluirCV:         incluirCV,
+		Visto:             q.Get("visto"),
+		UsuarioID:         usuario,
 	}, nil
 }
 
@@ -196,7 +198,7 @@ func (v *ControladoresV2) ManejarCandidatosGrupo(w http.ResponseWriter, r *http.
 		responderErrorV2(w, http.StatusServiceUnavailable, "BASE_DATOS_NO_DISPONIBLE", "Servicio de candidatos no disponible", nil)
 		return
 	}
-	consulta, err := parsearConsultaCandidatos(r, true)
+	consulta, err := parsearConsultaCandidatos(r, true, v.usuarioDe(r))
 	if err != nil {
 		traducirErrorV2(w, err)
 		return
@@ -216,7 +218,7 @@ func (v *ControladoresV2) ManejarCandidatosVacante(w http.ResponseWriter, r *htt
 		responderErrorV2(w, http.StatusServiceUnavailable, "BASE_DATOS_NO_DISPONIBLE", "Servicio de candidatos no disponible", nil)
 		return
 	}
-	consulta, err := parsearConsultaCandidatos(r, false)
+	consulta, err := parsearConsultaCandidatos(r, false, v.usuarioDe(r))
 	if err != nil {
 		traducirErrorV2(w, err)
 		return
@@ -236,7 +238,7 @@ func (v *ControladoresV2) ManejarCandidatosTransversales(w http.ResponseWriter, 
 		responderErrorV2(w, http.StatusServiceUnavailable, "BASE_DATOS_NO_DISPONIBLE", "Servicio de candidatos no disponible", nil)
 		return
 	}
-	consulta, err := parsearConsultaCandidatos(r, false)
+	consulta, err := parsearConsultaCandidatos(r, false, v.usuarioDe(r))
 	if err != nil {
 		traducirErrorV2(w, err)
 		return

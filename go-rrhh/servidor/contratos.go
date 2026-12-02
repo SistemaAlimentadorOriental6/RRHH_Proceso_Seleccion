@@ -46,6 +46,11 @@ type LectorCandidatosAlcanceDB interface {
 	PostulacionPorIdentificador(ctx context.Context, identificador string, incluirCV bool) (*modelos.Candidato, error)
 }
 
+// MarcadorVistosDB guarda qué personas ya revisó cada usuario.
+type MarcadorVistosDB interface {
+	MarcarPersonaVista(ctx context.Context, usuario, personaID string, visto bool) error
+}
+
 // AlmacenTrabajosAnalisisDB persiste trabajos de análisis y sus eventos SSE en MySQL.
 type AlmacenTrabajosAnalisisDB interface {
 	RecuperarTrabajosAnalisisInterrumpidos(ctx context.Context) (int, error)

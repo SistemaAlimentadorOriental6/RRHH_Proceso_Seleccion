@@ -1,5 +1,5 @@
 import { SvelteMap } from 'svelte/reactivity';
-import { ErrorApi } from '../../../compartido/servicios/clienteHttp';
+import { ErrorApi, pedirJson } from '../../../compartido/servicios/clienteHttp';
 import type {
   CandidatoApi,
   CandidatoEnVivo,
@@ -8,6 +8,7 @@ import type {
   EstadoEtapa,
   FaseCandidato,
   FiltroCandidatos,
+  FiltroVisto,
   IdEtapa,
   NivelLinea,
   OrdenCandidatos,
@@ -46,6 +47,7 @@ export interface OpcionesCargaCandidatos {
   filtro?: FiltroCandidatos;
   busqueda?: string;
   orden?: OrdenCandidatos;
+  visto?: FiltroVisto;
   limite?: number;
   deduplicarPersona?: boolean;
   incluirCv?: boolean;
@@ -108,6 +110,7 @@ export class AlmacenCandidatosVacante {
   filtro = $state<FiltroCandidatos>('todos');
   busqueda = $state('');
   orden = $state<OrdenCandidatos>('defecto');
+  visto = $state<FiltroVisto>('todos');
 
   private porIdentidad = new SvelteMap<string, CandidatoEnVivo>();
 
@@ -144,6 +147,7 @@ export class AlmacenCandidatosVacante {
     const filtro = opciones.filtro ?? 'todos';
     const busqueda = opciones.busqueda ?? '';
     const orden = opciones.orden ?? 'defecto';
+    const visto = opciones.visto ?? 'todos';
     const limite = opciones.limite ?? LIMITE_POR_DEFECTO;
     const incluirCv = opciones.incluirCv ?? false;
 
@@ -155,6 +159,7 @@ export class AlmacenCandidatosVacante {
       this.alcanceId === alcanceId &&
       this.filtro === filtro &&
       this.busqueda === busqueda &&
+      this.visto === visto &&
       this.orden === orden;
 
     this.controladorLista?.abort();
@@ -166,6 +171,7 @@ export class AlmacenCandidatosVacante {
     this.filtro = filtro;
     this.busqueda = busqueda;
     this.orden = orden;
+    this.visto = visto;
     this.limiteActual = limite;
     this.deduplicarActual = deduplicar;
     this.incluirCvActual = incluirCv;
@@ -192,6 +198,7 @@ export class AlmacenCandidatosVacante {
           deduplicar_persona: deduplicar,
           busqueda: busqueda.trim() || undefined,
           orden,
+          visto,
           limite,
           offset: 0,
           incluir_cv: incluirCv
@@ -259,6 +266,7 @@ export class AlmacenCandidatosVacante {
           deduplicar_persona: this.deduplicarActual,
           busqueda: this.busqueda.trim() || undefined,
           orden: this.orden,
+          visto: this.visto,
           limite: this.limiteActual,
           offset: this.offsetActual,
           incluir_cv: this.incluirCvActual
@@ -499,6 +507,24 @@ export class AlmacenCandidatosVacante {
       if (this.controladorLista === controlador) {
         this.controladorLista = null;
       }
+    }
+  }
+
+  /** Marca o desmarca a una persona como vista (por usuario). Se refleja de inmediato y se revierte si el servidor falla. */
+  async marcarVisto(personaId: string, visto: boolean): Promise<void> {
+    const aplicar = (valor: boolean) => {
+      for (const [id, c] of [...this.porIdentidad]) {
+        if (c.resultado?.persona_id === personaId) {
+          this.porIdentidad.set(id, { ...c, resultado: { ...c.resultado, visto: valor } });
+        }
+      }
+    };
+    aplicar(visto);
+    try {
+      await pedirJson(`/api/personas/${encodeURIComponent(personaId)}/visto`, { method: visto ? 'PUT' : 'DELETE' });
+    } catch (e) {
+      aplicar(!visto);
+      throw e;
     }
   }
 

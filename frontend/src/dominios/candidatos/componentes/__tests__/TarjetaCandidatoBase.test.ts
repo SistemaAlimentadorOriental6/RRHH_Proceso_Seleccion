@@ -64,7 +64,7 @@ describe("TarjetaCandidatoBase", () => {
     expect(screen.getByText("CARLOS ANDRÉS PÉREZ")).toBeTruthy();
     expect(screen.getByText("C.C. 1020304050")).toBeTruthy();
     expect(screen.getByText("Computrabajo")).toBeTruthy();
-    expect(screen.getByText("Reglas v3")).toBeTruthy();
+    expect(screen.getByTitle(/Reglas v3/)).toBeTruthy();
     expect(screen.getByText("88")).toBeTruthy();
 
     await fireEvent.click(screen.getByRole("button", { name: /Ver flujo/i }));

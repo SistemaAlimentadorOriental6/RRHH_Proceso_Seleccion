@@ -1,7 +1,6 @@
 <script lang="ts">
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import {
-    Briefcase01Icon,
     Clock01Icon,
     ReloadIcon,
     CheckmarkCircle02Icon,
@@ -10,8 +9,10 @@
     ArrowDown01Icon,
     Search01Icon,
   } from "@hugeicons/core-free-icons";
+  import type { Snippet } from "svelte";
   import DesplegableTarjetas from "../../../compartido/componentes/DesplegableTarjetas.svelte";
   import type {
+    FiltroVisto,
     OrdenCandidatos,
     ResumenKpis,
   } from "../contratos/modelosCandidatos";
@@ -46,10 +47,14 @@
     idVacanteFiltrada?: string | null;
     textoBusqueda?: string;
     orden?: OrdenCandidatos;
+    visto?: FiltroVisto;
+    alCambiarVisto?: (visto: FiltroVisto) => void;
     alActualizarCatalogo: () => void;
     alVerTodasLasVacantes?: () => void;
     alCambiarBusqueda?: (valor: string) => void;
     alCambiarOrden?: (orden: OrdenCandidatos) => void;
+    /** Botones extra de la barra (p. ej. cargar hojas de vida). */
+    acciones?: Snippet;
   }
 
   let {
@@ -68,11 +73,14 @@
     kpisAlcance = null,
     idVacanteFiltrada = null,
     textoBusqueda = $bindable(""),
-    orden = $bindable<OrdenCandidatos>("defecto"),
+    orden = $bindable<OrdenCandidatos>("ultimo_analisis"),
+    visto = "todos",
+    alCambiarVisto,
     alActualizarCatalogo,
     alVerTodasLasVacantes,
     alCambiarBusqueda,
     alCambiarOrden,
+    acciones,
   }: Propiedades = $props();
 
   const ETIQUETA_CONEXION = {
@@ -109,6 +117,12 @@
     },
   ];
 
+  const OPCIONES_VISTO: { valor: FiltroVisto; etiqueta: string }[] = [
+    { valor: "no_vistos", etiqueta: "Sin ver" },
+    { valor: "vistos", etiqueta: "Vistos" },
+    { valor: "todos", etiqueta: "Todos" },
+  ];
+
   let ahora = $state(Date.now());
   $effect(() => {
     const t = setInterval(() => (ahora = Date.now()), 30_000);
@@ -121,13 +135,6 @@
 
   const horarioProgramado = $derived(
     describirHorarioProgramado(horarios, diasHabiles),
-  );
-  const textoInsignia = $derived(
-    sincronizando
-      ? "Sincronizando ventana…"
-      : horarios.length > 0
-        ? etiquetaCortes(horarios)
-        : "Catálogo programado",
   );
   const textoUltima = $derived(
     formatearUltimaSincronizacion(ultimaSincronizacionEn, ahora),
@@ -145,14 +152,17 @@
 
 <section class="panel-superior">
   <div class="textos">
-    <div class="fila-insignia">
-      <span
-        class="insignia-modulo"
-        title="Computrabajo se sincroniza solo de {horarioProgramado} (hora Colombia)"
-      >
-        <HugeiconsIcon icon={Briefcase01Icon} size={13} strokeWidth={2.2} />
-        <span>{textoInsignia}</span>
-      </span>
+    {#if idVacanteFiltrada && alVerTodasLasVacantes}
+      <button type="button" class="boton-volver" onclick={alVerTodasLasVacantes}>
+        ← Ver todas las vacantes ({totalVacantes})
+      </button>
+    {/if}
+    <h2 class="titulo-seccion">{titulo}</h2>
+    <dl
+      class="ventanas-computrabajo"
+      aria-label="Sincronización programada con Computrabajo"
+      title="Computrabajo se sincroniza solo de {horarioProgramado} (hora Colombia){horarios.length > 0 ? ' · ' + etiquetaCortes(horarios) : ''}"
+    >
       <span
         class="estado-conexion conexion-{conexion}"
         role="status"
@@ -161,31 +171,9 @@
         <span class="punto-conexion" aria-hidden="true"></span>
         {ETIQUETA_CONEXION[conexion]}
       </span>
-      <button
-        type="button"
-        class="boton-actualizar"
-        disabled={cargandoCatalogo}
-        title="Actualizar vista desde la base de datos"
-        onclick={alActualizarCatalogo}
-      >
-        <HugeiconsIcon icon={ReloadIcon} size={12} strokeWidth={2.2} />
-        <span>Actualizar</span>
-      </button>
-      {#if idVacanteFiltrada && alVerTodasLasVacantes}
-        <button
-          type="button"
-          class="boton-volver"
-          onclick={alVerTodasLasVacantes}
-        >
-          ← Ver todas las vacantes ({totalVacantes})
-        </button>
+      {#if sincronizando}
+        <span class="sincronizando">Sincronizando ventana…</span>
       {/if}
-    </div>
-    <h2 class="titulo-seccion">{titulo}</h2>
-    <dl
-      class="ventanas-computrabajo"
-      aria-label="Sincronización programada con Computrabajo"
-    >
       <div class="dato-ventana">
         <dt>Última sincronización</dt>
         <dd>{textoUltima}</dd>
@@ -200,15 +188,27 @@
           <dd>{ventanaActual ?? "Ahora"}</dd>
         </div>
       {/if}
+      <button
+        type="button"
+        class="boton-actualizar"
+        disabled={cargandoCatalogo}
+        title="Actualizar vista desde la base de datos"
+        onclick={alActualizarCatalogo}
+      >
+        <HugeiconsIcon icon={ReloadIcon} size={12} strokeWidth={2.2} />
+        <span>Actualizar</span>
+      </button>
     </dl>
   </div>
 
   <div class="bloque-busqueda">
     <div class="kpis">
-      <div class="kpi">
-        <span>Vacantes</span>
-        <strong>{totalVacantes}</strong>
-      </div>
+      {#if !idVacanteFiltrada}
+        <div class="kpi">
+          <span>Vacantes</span>
+          <strong>{totalVacantes}</strong>
+        </div>
+      {/if}
       {#if !idVacanteFiltrada && totalesGlobales.personasTotal > 0}
         <div
           class="kpi"
@@ -255,6 +255,23 @@
         ariaLabel="Ordenar candidatos"
       />
     {/if}
+
+    {#if idVacanteFiltrada && alCambiarVisto}
+      <div class="filtro-visto" role="group" aria-label="Filtrar por vistos">
+        {#each OPCIONES_VISTO as o (o.valor)}
+          <button
+            type="button"
+            class:activo={visto === o.valor}
+            aria-pressed={visto === o.valor}
+            onclick={() => alCambiarVisto(o.valor)}
+          >
+            {o.etiqueta}
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {@render acciones?.()}
 
     <label class="campo-busqueda">
       <span class="icono-busqueda">
@@ -316,22 +333,11 @@
     gap: 8px;
   }
 
-  .insignia-modulo {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 3px 10px;
-    border-radius: 999px;
-    background: rgba(var(--vs-primary-raw), 0.12);
-    color: var(--color-primario);
-    font-size: 11px;
-    font-weight: 700;
-  }
-
   .ventanas-computrabajo {
     display: flex;
     flex-wrap: wrap;
-    gap: 4px 18px;
+    align-items: center;
+    gap: 6px 16px;
     margin: 2px 0 0;
     font-size: 12px;
     color: #5c6b7a;
@@ -437,6 +443,15 @@
     color: var(--color-primario);
   }
 
+  .sincronizando {
+    font-weight: 600;
+    color: var(--color-primario);
+  }
+
+  .boton-volver {
+    align-self: flex-start;
+  }
+
   .titulo-seccion {
     font-size: 17px;
     font-weight: 700;
@@ -493,6 +508,27 @@
 
   .kpi-azul strong {
     color: #2563eb;
+  }
+
+  .filtro-visto {
+    display: inline-flex;
+    padding: 3px;
+    border-radius: 999px;
+    background: var(--color-fondo-soft);
+  }
+
+  .filtro-visto button {
+    padding: 7px 12px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--color-texto-grey);
+    cursor: pointer;
+  }
+
+  .filtro-visto button.activo {
+    background: #ffffff;
+    color: var(--color-texto-dark);
   }
 
   .campo-busqueda {

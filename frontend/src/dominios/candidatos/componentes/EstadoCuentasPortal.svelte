@@ -23,19 +23,12 @@
     alReanudar: () => void;
   }
 
-  let { version, analisisActivo, analisisCompletado, alReanudar }: Propiedades = $props();
+  let { version, analisisActivo, alReanudar }: Propiedades = $props();
 
   let cuentas = $state<CuentaPortal[]>([]);
   let ahora = $state(Date.now());
   let habilitando = $state<number | null>(null);
   let error = $state<string | null>(null);
-
-  const ETIQUETA: Record<CuentaPortal["estado"], string> = {
-    activo: "Activa",
-    resolviendo_captcha: "Resolviendo captcha",
-    en_enfriamiento: "En enfriamiento",
-    requiere_atencion: "Requiere atención",
-  };
 
   async function cargar(): Promise<void> {
     try {
@@ -50,6 +43,7 @@
     void cargar();
   });
 
+  const pausadas = $derived(cuentas.filter((c) => c.estado !== "activo"));
   const hayCuentaRegresiva = $derived(cuentas.some((c) => c.estado === "en_enfriamiento" && c.hasta));
 
   $effect(() => {
@@ -67,11 +61,6 @@
     return `${Math.floor(seg / 60)}:${String(seg % 60).padStart(2, "0")}`;
   }
 
-  function etiqueta(c: CuentaPortal): string {
-    if (c.estado === "activo" && analisisCompletado && !analisisActivo) return "Completado";
-    return ETIQUETA[c.estado];
-  }
-
   async function reanudar(c: CuentaPortal): Promise<void> {
     habilitando = c.cuenta;
     error = null;
@@ -87,118 +76,89 @@
   }
 </script>
 
-{#if cuentas.length > 0}
-  <section class="cuentas-portal" aria-label="Estado de las cuentas de Computrabajo">
-    {#each cuentas as c (c.cuenta)}
-      <div class="cuenta estado-{c.estado}" role={c.estado === "activo" ? undefined : "alert"}>
-        <div class="cabecera">
-          <strong>Cuenta {c.cuenta}{c.usuario ? ` · ${c.usuario}` : ""}</strong>
-          <span class="chip">
-            {etiqueta(c)}{#if c.estado === "en_enfriamiento" && c.hasta}
-              · se reanuda sola en {restante(c.hasta)}{/if}
-          </span>
-        </div>
-        {#if c.estado !== "activo"}
-          {#if c.motivo}<p>{c.motivo}</p>{/if}
-          {#if c.reintentos_max > 0 && c.estado !== "resolviendo_captcha"}
-            <p class="detalle">Reintentos automáticos: {c.reintentos} de {c.reintentos_max}</p>
-          {/if}
-          {#if c.estado !== "resolviendo_captcha"}
-            <button
-              type="button"
-              disabled={habilitando !== null || analisisActivo}
-              title="Úselo cuando ya haya completado la verificación en Computrabajo con esta cuenta"
-              onclick={() => void reanudar(c)}
-            >
-              {habilitando === c.cuenta ? "Habilitando…" : "Ya verifiqué · Reanudar análisis"}
-            </button>
-          {/if}
+{#if pausadas.length > 0}
+  <section class="aviso-portal" aria-label="Estado de la sincronización con Computrabajo">
+    {#each pausadas as c (c.cuenta)}
+      <span
+        class="pastilla estado-{c.estado}"
+        role="status"
+        title="Cuenta {c.cuenta}{c.usuario ? ` · ${c.usuario}` : ''}: {c.motivo ?? ''}{c.reintentos_max > 0 ? ` · reintento ${c.reintentos} de ${c.reintentos_max}` : ''}"
+      >
+        <span class="punto" aria-hidden="true"></span>
+        {#if c.estado === "resolviendo_captcha"}
+          Verificando con el portal…
+        {:else if c.estado === "en_enfriamiento" && c.hasta}
+          Sincronización en pausa · se reanuda sola en {restante(c.hasta)}
+        {:else}
+          Sincronización en pausa
+          <button
+            type="button"
+            class="reanudar"
+            disabled={habilitando !== null || analisisActivo}
+            onclick={() => void reanudar(c)}
+          >
+            {habilitando === c.cuenta ? "Reanudando…" : "Reanudar"}
+          </button>
         {/if}
-      </div>
+      </span>
     {/each}
-    {#if error}<p class="error" role="alert">{error}</p>{/if}
+    {#if error}<span class="error" role="alert">{error}</span>{/if}
   </section>
 {/if}
 
 <style>
-  .cuentas-portal {
+  .aviso-portal {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
-  }
-
-  .cuenta {
-    flex: 1 1 260px;
-    display: flex;
-    flex-direction: column;
     gap: 6px;
-    padding: 10px 16px;
-    border-radius: 18px;
-    background: var(--color-fondo-soft);
-    color: var(--color-texto-dark);
-    font-size: 13px;
   }
 
-  .cabecera {
-    display: flex;
-    flex-wrap: wrap;
+  .pastilla {
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .chip {
+    gap: 7px;
     padding: 3px 10px;
     border-radius: 999px;
-    background: rgba(34, 197, 94, 0.14);
-    color: #166534;
+    background: rgba(245, 158, 11, 0.12);
+    color: #92590b;
+    font-size: 11.5px;
     font-weight: 600;
     font-variant-numeric: tabular-nums;
   }
 
-  .estado-resolviendo_captcha,
-  .estado-en_enfriamiento {
-    background: rgba(245, 158, 11, 0.1);
-    color: #92590b;
+  .punto {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #f0a020;
   }
 
   .estado-requiere_atencion {
-    background: rgba(239, 68, 68, 0.08);
+    background: rgba(239, 68, 68, 0.1);
     color: #b42323;
   }
 
-  .cuenta:not(.estado-activo) .chip {
-    background: rgba(0, 0, 0, 0.07);
+  .estado-requiere_atencion .punto {
+    background: #ef4444;
+  }
+
+  .reanudar {
+    padding: 1px 8px;
+    border-radius: 999px;
+    background: #ffffff;
     color: inherit;
-  }
-
-  p {
-    line-height: 1.45;
-    overflow-wrap: anywhere;
-  }
-
-  .detalle {
-    opacity: 0.8;
-  }
-
-  button {
-    align-self: flex-start;
-    padding: 8px 14px;
-    border: 0;
-    border-radius: 14px;
-    background: var(--color-texto-dark);
-    color: #fff;
-    font-weight: 600;
+    font-size: 11px;
+    font-weight: 700;
     cursor: pointer;
   }
 
-  button:disabled {
+  .reanudar:disabled {
     opacity: 0.5;
     cursor: not-allowed;
   }
 
   .error {
-    flex-basis: 100%;
+    font-size: 11.5px;
     color: #b42323;
   }
 </style>

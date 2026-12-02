@@ -167,6 +167,7 @@ type ControladorRRHH struct {
 	catalogoDB             CatalogoVacantesDB
 	sincDB                 SincronizadorCatalogoDB
 	lectorAlcanceDB        LectorCandidatosAlcanceDB
+	vistosDB               MarcadorVistosDB // nil sin base de datos
 	trabajosDB             AlmacenTrabajosAnalisisDB
 	pendientesDB           LectorPendientesReintentoDB
 	rankingDB              RepositorioRankingDB
@@ -336,6 +337,9 @@ func (c *ControladorRRHH) enlazarAdaptadoresBase(origen any) {
 	}
 	if lec, ok := origen.(LectorCandidatosAlcanceDB); ok {
 		c.lectorAlcanceDB = lec
+	}
+	if mv, ok := origen.(MarcadorVistosDB); ok {
+		c.vistosDB = mv
 	}
 	if trab, ok := origen.(AlmacenTrabajosAnalisisDB); ok {
 		c.trabajosDB = trab

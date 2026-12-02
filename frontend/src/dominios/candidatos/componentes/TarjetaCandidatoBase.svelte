@@ -8,6 +8,8 @@
     Alert02Icon,
     WorkflowSquare10Icon,
     File02Icon,
+    Mail01Icon,
+    MailOpen01Icon,
   } from "@hugeicons/core-free-icons";
   import {
     ETIQUETA_ETAPA,
@@ -40,6 +42,8 @@
     siempreMostrarResultados?: boolean;
     alAbrirFlujo: () => void;
     alAbrirResultados: () => void;
+    /** Si se pasa, la tarjeta muestra el botón «visto» (solo con persona identificada). */
+    alAlternarVisto?: (visto: boolean) => void;
   }
 
   let {
@@ -55,6 +59,7 @@
     siempreMostrarResultados = false,
     alAbrirFlujo,
     alAbrirResultados,
+    alAlternarVisto,
   }: Propiedades = $props();
 
   const ETIQUETA_CORTA_ETAPA: Record<(typeof ORDEN_ETAPAS)[number], string> = {
@@ -75,6 +80,9 @@
   const ev = $derived(candidato.resultado?.evaluacion_idoneidad);
   const ia = $derived(candidato.resultado?.evaluacion_ia ?? null);
   const resumen = $derived(resumenEstadoCandidato(candidato));
+  const textoSintesis = $derived(ia?.por_que_es_el_hombre || ia?.dictamen || "");
+  const visto = $derived(Boolean(candidato.resultado?.visto));
+  const puedeMarcar = $derived(Boolean(alAlternarVisto && candidato.resultado?.persona_id));
   const porCorreo = $derived(
     candidato.origen === "correo" || candidato.urlDetalle.startsWith("correo:"),
   );
@@ -127,7 +135,15 @@
   </div>
 {:else}
   <div class="fila-superior-persona">
-    <span class="pildora veredicto-{veredicto}">
+    <span
+      class="pildora veredicto-{veredicto}"
+      title={[
+        ev?.regla_version ? `Reglas v${ev.regla_version}` : "",
+        mostrarGuardado && candidato.desdeCache ? "Guardado" : "",
+      ]
+        .filter(Boolean)
+        .join(" · ")}
+    >
       {#if veredicto === "apto"}
         <HugeiconsIcon icon={CheckmarkCircle02Icon} size={12} strokeWidth={2.3} />
       {:else if veredicto === "no_apto"}
@@ -151,17 +167,6 @@
           En cola
         </span>
       {/if}
-      {#if mostrarGuardado && candidato.desdeCache}
-        <span class="etiqueta-meta">Guardado</span>
-      {/if}
-      {#if ev?.regla_version}
-        <span
-          class="etiqueta-meta"
-          title="Evaluado con la versión {ev.regla_version} de los parámetros de aceptación"
-        >
-          Reglas v{ev.regla_version}
-        </span>
-      {/if}
       <span
         class="etiqueta-meta {porCorreo
           ? 'etiqueta-correo'
@@ -172,6 +177,18 @@
       >
         {porCorreo ? "Correo" : "Computrabajo"}
       </span>
+      {#if puedeMarcar}
+        <button
+          type="button"
+          class="boton-visto"
+          class:activo={visto}
+          aria-pressed={visto}
+          title={visto ? "Visto · clic para marcar como no leído" : "No leído · clic para marcar como visto"}
+          onclick={() => alAlternarVisto?.(!visto)}
+        >
+          <HugeiconsIcon icon={visto ? MailOpen01Icon : Mail01Icon} size={13} strokeWidth={2.2} />
+        </button>
+      {/if}
       {#if mostrarOrden}
         <span
           class="etiqueta-orden"
@@ -179,7 +196,7 @@
             ? "Orden de llegada de la hoja de vida por correo"
             : "Orden de postulación en Computrabajo"}
         >
-          {porCorreo ? "Hoja de vida" : "Postulado"} #{candidato.indice}
+          #{candidato.indice}
         </span>
       {/if}
     </div>
@@ -262,10 +279,10 @@
     {/key}
   {/if}
 
-  {#if mostrarSintesisIa && ia}
+  {#if mostrarSintesisIa && textoSintesis}
     <div class="sintesis-ia">
       <span class="etiqueta-sintesis">Síntesis IA</span>
-      <p>{ia.por_que_es_el_hombre ?? ia.dictamen}</p>
+      <p>{textoSintesis}</p>
     </div>
   {/if}
 
@@ -303,7 +320,6 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    flex-wrap: wrap;
     gap: 6px 8px;
     min-width: 0;
   }
@@ -311,7 +327,7 @@
   .chips-meta-persona {
     display: inline-flex;
     align-items: center;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     justify-content: flex-end;
     gap: 6px;
     min-width: 0;
@@ -344,10 +360,33 @@
     color: #b9700a;
   }
 
+  .boton-visto {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 22px;
+    border-radius: 999px;
+    background: #ffffff;
+    color: var(--color-texto-grey);
+    cursor: pointer;
+  }
+
+  .boton-visto:not(.activo) {
+    background: rgba(37, 99, 235, 0.12);
+    color: #2563eb;
+  }
+
+  .boton-visto.activo {
+    background: rgba(var(--vs-primary-raw), 0.14);
+    color: var(--color-primario);
+  }
+
   .cabecera-persona {
     display: flex;
     gap: 12px;
     align-items: center;
+    min-height: 58px;
   }
 
   .avatar {
@@ -708,7 +747,8 @@
     align-items: center;
     justify-content: center;
     gap: 8px;
-    padding: 9px 14px;
+    padding: 9px 10px;
+    white-space: nowrap;
     border-radius: 14px;
     background: #ffffff;
     color: var(--color-primario);

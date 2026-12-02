@@ -1166,6 +1166,13 @@ func (s *ServicioAnalisis) ObtenerJob(ctx context.Context, id string) (*JobAnali
 	vivo := s.activos[id]
 	s.mu.Unlock()
 
+	// El análisis del correo corre como job local (id no UUID) y no está en la base: se informa su estado en vivo.
+	if s.jobExternoActivo != nil {
+		if ext := s.jobExternoActivo(); ext != nil && ext.ID == id {
+			dto := dtoDesdeEstadoJob(ext.estadoJob())
+			return &dto, nil
+		}
+	}
 	if db != nil {
 		t, err := db.ObtenerTrabajoAnalisis(ctx, id)
 		if err != nil {

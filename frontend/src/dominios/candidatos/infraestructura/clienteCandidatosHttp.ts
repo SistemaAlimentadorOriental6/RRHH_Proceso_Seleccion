@@ -32,6 +32,7 @@ function construirQueryCandidatos(params: ConsultaCandidatosParams = {}): string
   if (params.orden) {
     q.set('orden', params.orden === 'defecto' ? 'reciente' : params.orden);
   }
+  if (params.visto && params.visto !== 'todos') q.set('visto', params.visto);
   if (params.limite !== undefined) q.set('limite', String(params.limite));
   if (params.offset !== undefined) q.set('offset', String(params.offset));
   if (params.incluir_cv !== undefined) q.set('incluir_cv', params.incluir_cv ? '1' : '0');

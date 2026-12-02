@@ -102,6 +102,7 @@ func (s *ServidorWeb) rutas() http.Handler {
 	mux.HandleFunc("POST /api/computrabajo/vacantes/{id}/candidatos/{candidato}/solicitar-datos", c.ManejarSolicitarDatosFaltantes)
 	// Datos faltantes: página pública del candidato (se entra con un token de un solo uso, no con
 	// datos en la URL) y herramientas del reclutador.
+	mux.HandleFunc("POST /api/hojas-de-vida", c.ManejarCargarHojasVida)
 	mux.HandleFunc("GET /api/validar-datos/{token}", c.ManejarVerSolicitudDatos)
 	mux.HandleFunc("POST /api/validar-datos/{token}", c.ManejarEnviarDatosSolicitud)
 	mux.HandleFunc("GET /api/postulaciones/{id}/historial", c.ManejarHistorialPostulacion)
@@ -197,6 +198,8 @@ func (s *ServidorWeb) rutas() http.Handler {
 	mux.HandleFunc("GET /api/v2/grupos/{slug}/candidatos", v2.ManejarCandidatosGrupo)
 	mux.HandleFunc("GET /api/v2/vacantes/{id}/candidatos", v2.ManejarCandidatosVacante)
 	mux.HandleFunc("GET /api/v2/candidatos", v2.ManejarCandidatosTransversales)
+	mux.HandleFunc("PUT /api/personas/{id}/visto", c.ManejarMarcarVisto)
+	mux.HandleFunc("DELETE /api/personas/{id}/visto", c.ManejarMarcarVisto)
 	mux.HandleFunc("GET /api/v2/postulaciones/{id}", v2.ManejarPostulacionPorID)
 	mux.HandleFunc("POST /api/v2/computrabajo/sincronizar", v2.ManejarSincronizarComputrabajo)
 	mux.HandleFunc("GET /api/v2/computrabajo/sincronizacion/estado", v2.ManejarEstadoSincronizacion)

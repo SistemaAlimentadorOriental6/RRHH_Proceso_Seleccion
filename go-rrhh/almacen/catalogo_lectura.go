@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strings"
 	"time"
@@ -535,10 +536,24 @@ func (a *Almacen) paginarPostulacionesAlcance(
 		todas = deduplicarCabecerasPorPersona(todas)
 	}
 
+	// Sin la tabla (migración 045 pendiente) el listado sigue funcionando, solo sin marcas.
+	var vistas map[string]bool
+	if consulta.UsuarioID != "" {
+		v, err := a.personasVistas(ctx, consulta.UsuarioID)
+		if err != nil {
+			log.Printf("[!] No se pudieron leer las marcas de «visto»: %v", err)
+		}
+		vistas = v
+	}
+
 	busqueda := normalizarTextoBusqueda(consulta.Busqueda)
 	filtro := strings.TrimSpace(strings.ToLower(consulta.Filtro))
 	filtradas := make([]cabeceraPostulacion, 0, len(todas))
 	for _, c := range todas {
+		if (consulta.Visto == "no_vistos" && vistas[string(c.personaID)]) ||
+			(consulta.Visto == "vistos" && !vistas[string(c.personaID)]) {
+			continue
+		}
 		if !cumpleFiltroCandidatos(c, filtro) {
 			continue
 		}
@@ -583,6 +598,7 @@ func (a *Almacen) paginarPostulacionesAlcance(
 		for _, p := range pagina {
 			if c, ok := porID[idTexto(p.postulacionID)]; ok {
 				c.AnalizadoEn = p.analizadoEn
+				c.Visto = vistas[string(p.personaID)]
 				items = append(items, c)
 			}
 		}

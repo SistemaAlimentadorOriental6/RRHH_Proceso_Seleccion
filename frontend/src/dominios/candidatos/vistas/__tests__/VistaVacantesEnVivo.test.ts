@@ -188,7 +188,7 @@ describe("VistaVacantesEnVivo", () => {
     await fireEvent.click(botonReintentar);
     expect(espiaRecarga).toHaveBeenCalledWith(
       ID_GRUPO_OPERADOR_CONDUCTOR,
-      expect.objectContaining({ orden: "defecto" }),
+      expect.objectContaining({ orden: "ultimo_analisis" }),
     );
   });
 });

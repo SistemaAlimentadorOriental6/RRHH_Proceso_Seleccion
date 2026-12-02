@@ -1,8 +1,7 @@
 ﻿<script lang="ts">
   import { onDestroy, untrack } from "svelte";
-  import { flip } from "svelte/animate";
   import { fade, fly } from "svelte/transition";
-  import { cubicInOut, cubicOut } from "svelte/easing";
+  import { cubicOut } from "svelte/easing";
   import { SvelteSet } from "svelte/reactivity";
   import { HugeiconsIcon } from "@hugeicons/svelte";
   import { Alert02Icon, ReloadIcon } from "@hugeicons/core-free-icons";
@@ -10,6 +9,7 @@
   import type {
     CandidatoEnVivo,
     ElementoCatalogoVista,
+    FiltroVisto,
     OrdenCandidatos,
   } from "../contratos/modelosCandidatos";
   import {
@@ -30,6 +30,7 @@
   } from "../servicios/descarteAnimado.svelte";
   import CarrilColaAnalisis from "../componentes/CarrilColaAnalisis.svelte";
   import EncabezadoVacantesVivo from "../componentes/EncabezadoVacantesVivo.svelte";
+  import PanelCargaHojasVida from "../componentes/PanelCargaHojasVida.svelte";
   import EstadoCuentasPortal from "../componentes/EstadoCuentasPortal.svelte";
   import { ID_GRUPO_OPERADOR_CONDUCTOR } from "../dominio/calculoKpis";
   import TarjetaCandidatoBase from "../componentes/TarjetaCandidatoBase.svelte";
@@ -65,7 +66,8 @@
       : valor.replace(/([\\"])/g, "\\$1");
   }
 
-  let orden = $state<OrdenCandidatos>("defecto");
+  let orden = $state<OrdenCandidatos>("ultimo_analisis");
+  const visto: FiltroVisto = "todos"; // se cargan todos y la vista los separa en «No leídos» y «Vistos»
 
   const LIMITE_ANALISIS = 0;
   const REPOSO_TARJETA_MS = 3000;
@@ -143,10 +145,16 @@
       }
       void almacenCandidatosVacante.cargarLista(alcance, {
         orden,
+        visto,
         analisisActivo: analisisActivoEnAlcanceActual,
       });
     });
   });
+
+  function alternarVisto(candidato: CandidatoEnVivo, valor: boolean): void {
+    const persona = candidato.resultado?.persona_id;
+    if (persona) void almacenCandidatosVacante.marcarVisto(persona, valor).catch(() => {});
+  }
 
   function cambiarOrdenCandidatos(nuevoOrden: OrdenCandidatos): void {
     orden = nuevoOrden;
@@ -154,6 +162,7 @@
     if (idVacanteFiltrada) {
       void almacenCandidatosVacante.cargarLista(idVacanteFiltrada, {
         orden: nuevoOrden,
+        visto,
         analisisActivo: analisisActivoEnAlcanceActual,
       });
     }
@@ -321,6 +330,7 @@
   const candidatosResultados = $derived(
     candidatosVisibles.filter((c) => !enCola(c)),
   );
+  const esVisto = (c: CandidatoEnVivo) => Boolean(c.resultado?.visto);
 
   let limiteResultados = $state(TANDA_RESULTADOS);
   $effect(() => {
@@ -337,19 +347,6 @@
   const animarReacomodo = $derived(
     candidatosCola.length + resultadosVisibles.length <= MAX_TARJETAS_ANIMADAS,
   );
-  const sinMovimiento = Boolean(
-    typeof matchMedia !== "undefined" &&
-      matchMedia("(prefers-reduced-motion: reduce)")?.matches,
-  );
-
-  function acomodar(
-    nodo: Element,
-    rects: { from: DOMRect; to: DOMRect },
-    parametros?: Parameters<typeof flip>[2],
-  ) {
-    if (sinMovimiento || !animarReacomodo) return { duration: 0 };
-    return flip(nodo, rects, parametros);
-  }
 
   const idConAvatar = $derived(
     (
@@ -421,7 +418,13 @@
     alActualizarCatalogo={() => void almacenVacantes.recargar(false)}
     {alVerTodasLasVacantes}
     alCambiarOrden={cambiarOrdenCandidatos}
-  />
+  >
+    {#snippet acciones()}
+      {#if idVacanteFiltrada === ID_GRUPO_OPERADOR_CONDUCTOR}
+        <PanelCargaHojasVida alCargar={() => void almacenVacantes.recargar(false)} />
+      {/if}
+    {/snippet}
+  </EncabezadoVacantesVivo>
 
   {#if almacenVacantes.error}
     <div class="caja-aviso caja-error" role="alert">
@@ -625,8 +628,7 @@
                     <p>Ningún candidato coincide con la búsqueda.</p>
                   </div>
                 {:else}
-                  <div class="grilla-candidatos">
-                    {#each resultadosVisibles as candidato (candidato.identidadEstable)}
+                  {#snippet tarjetaResultado(candidato: CandidatoEnVivo)}
                       {@const veredicto = veredictoDe(candidato)}
                       <div
                         data-identidad={candidato.identidadEstable}
@@ -642,10 +644,6 @@
                           veredicto === "no_apto"}
                         class:recien-pendiente={enReposo(candidato) &&
                           veredicto === "pendiente"}
-                        animate:acomodar={{
-                          duration: 600,
-                          easing: cubicInOut,
-                        }}
                         in:fly={{ y: 24, duration: 350, easing: cubicOut }}
                         out:fade={{ duration: 120 }}
                       >
@@ -658,15 +656,46 @@
                               vacante.id,
                               claveRutaCandidato(candidato),
                             )}
-                          alAbrirResultados={() =>
+                          alAbrirResultados={() => {
+                            alternarVisto(candidato, true);
                             alAbrirResultadosCandidato(
                               vacante.id,
                               claveRutaCandidato(candidato),
-                            )}
+                            );
+                          }}
+                          alAlternarVisto={(v) => alternarVisto(candidato, v)}
                         />
                       </div>
-                    {/each}
-                  </div>
+                  {/snippet}
+
+                  {@const sinLeer = resultadosVisibles.filter((c) => !esVisto(c))}
+                  {@const leidos = resultadosVisibles.filter(esVisto)}
+                  <h5 class="subtitulo-lectura">
+                    <span class="punto-no-leido" aria-hidden="true"></span>
+                    No leídos
+                    <span class="contador-seccion">{sinLeer.length}</span>
+                  </h5>
+                  {#if sinLeer.length === 0}
+                    <p class="nota-lectura">Ya viste a todas las personas de esta lista.</p>
+                  {:else}
+                    <div class="grilla-candidatos">
+                      {#each sinLeer as candidato (candidato.identidadEstable)}
+                        {@render tarjetaResultado(candidato)}
+                      {/each}
+                    </div>
+                  {/if}
+
+                  {#if leidos.length > 0}
+                    <h5 class="subtitulo-lectura">
+                      Vistos
+                      <span class="contador-seccion">{leidos.length}</span>
+                    </h5>
+                    <div class="grilla-candidatos grilla-vistos">
+                      {#each leidos as candidato (candidato.identidadEstable)}
+                        {@render tarjetaResultado(candidato)}
+                      {/each}
+                    </div>
+                  {/if}
                 {/if}
 
                 {#if candidatosResultados.length > resultadosVisibles.length}
@@ -822,6 +851,34 @@
     background: #ffffff;
     font-size: 11px;
     color: #6b7a89;
+  }
+
+  .subtitulo-lectura {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin: 14px 0 8px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--color-texto-grey);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+
+  .punto-no-leido {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #2563eb;
+  }
+
+  .nota-lectura {
+    font-size: 12px;
+    color: var(--color-texto-grey);
+  }
+
+  .grilla-vistos {
+    opacity: 0.72;
   }
 
   .grilla-candidatos {
