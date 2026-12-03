@@ -349,7 +349,7 @@ func ritmoComputrabajo() RitmoComputrabajo {
 		PausaFicha:      rangoPausa("RRHH_CT_PAUSA_FICHA", 3000, 6500),
 		PausaVacante:    rangoPausa("RRHH_CT_PAUSA_VACANTE", 6000, 12000),
 		PausaCarga:      rangoPausa("RRHH_CT_PAUSA_CARGA", 900, 2200),
-		UmbralConocidos: entero("RRHH_CT_UMBRAL_CONOCIDOS", 15, 1, 1000),
+		UmbralConocidos: entero("RRHH_CT_UMBRAL_CONOCIDOS", 0, 0, 1000),
 		CategoriasCF:    lista(os.Getenv("RRHH_CT_CATEGORIAS_CF")),
 		// Mínimo 1 min: el enfriamiento no se puede apagar desde el .env.
 		Enfriamiento:          time.Duration(entero("RRHH_CT_ENFRIAMIENTO_MIN", 30, 1, 1440)) * time.Minute,

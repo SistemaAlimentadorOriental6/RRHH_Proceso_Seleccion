@@ -260,6 +260,7 @@ func (c *ControladorRRHH) inicializarServiciosV2() {
 	)
 	c.servicioSincronizacion.ConPoliticaAcceso(c.politica, c.ahora)
 	c.servicioAnalisis.ConPoliticaAcceso(c.politica, c.ahora)
+	c.servicioAnalisis.ConSincronizadorOfertas(c.servicioSincronizacion)
 	c.servicioAnalisis.pausaCambioCuenta = c.cfg.RitmoCT.PausaCambioCuenta
 	if c.cfg.DirectorioDescargas != "" {
 		// Hermana de descargas/, que sí se sirve por web.

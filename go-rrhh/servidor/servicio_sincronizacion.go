@@ -259,6 +259,78 @@ func (s *ServicioSincronizacion) ejecutarSincronizacion(contar bool) {
 	}
 }
 
+// SincronizarAhora ejecuta una sincronización síncrona del catálogo de Computrabajo hacia MySQL.
+// Se usa al iniciar el análisis de un grupo para descubrir ofertas nuevas antes de recorrer el portal.
+func (s *ServicioSincronizacion) SincronizarAhora(ctx context.Context, contar bool) error {
+	if s.puerta == nil || s.puerta.ComputrabajoDesactivado() {
+		return nil
+	}
+	if !s.puerta.CredencialesValidas() {
+		return ErrCredencialesNoConfiguradas
+	}
+	s.mu.Lock()
+	p := s.politica
+	s.mu.Unlock()
+	if p == nil {
+		return ErrCredencialesNoConfiguradas
+	}
+	if err := p.PuedeAccederComputrabajo(s.relojActual(), false); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	if s.enCurso {
+		s.mu.Unlock()
+		return nil
+	}
+	ahora := time.Now().UTC()
+	s.enCurso = true
+	s.iniciadaEn = &ahora
+	s.ultimoError = nil
+	s.mu.Unlock()
+
+	var errFinal error
+	defer func() {
+		fin := time.Now().UTC()
+		s.mu.Lock()
+		s.enCurso = false
+		s.ultimaEn = &fin
+		if errFinal != nil && s.baseCtx.Err() == nil {
+			msg := errFinal.Error()
+			s.ultimoError = &msg
+		}
+		s.mu.Unlock()
+
+		if s.bus != nil && s.baseCtx.Err() == nil {
+			if errFinal != nil {
+				_, msg := traducirErrorComputrabajo(errFinal)
+				if msg == "" {
+					msg = errFinal.Error()
+				}
+				s.bus.Emitir("vacantes", map[string]string{"error": msg})
+			} else {
+				s.bus.Emitir("vacantes", map[string]bool{"parcial": false})
+			}
+		}
+	}()
+
+	ofertas, err := s.puerta.LeerVacantesPortal(ctx, contar, nil)
+	if err != nil {
+		errFinal = err
+		return err
+	}
+	marcarAusentes := !s.puerta.ComputrabajoDesactivado()
+	if verif, ok := s.puerta.(interface{ UltimaLecturaPortalCompleta() bool }); ok {
+		marcarAusentes = marcarAusentes && verif.UltimaLecturaPortalCompleta()
+	}
+	if err := s.PersistirOfertas(context.WithoutCancel(s.baseCtx), ofertas, marcarAusentes); err != nil {
+		log.Printf("[!] Error persistiendo catálogo de vacantes en MySQL: %v", err)
+		errFinal = err
+		return err
+	}
+	return nil
+}
+
 // ActualizarConteoOferta confirma en MySQL los inscritos de una vacante ya analizada en la ventana.
 func (s *ServicioSincronizacion) ActualizarConteoOferta(ctx context.Context, id string, total *int) error {
 	s.mu.Lock()

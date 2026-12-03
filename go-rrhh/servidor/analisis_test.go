@@ -161,22 +161,21 @@ func TestAnalisisSSEDescarteTemprano(t *testing.T) {
 	if !carlos.EsApto {
 		t.Errorf("Carlos debía ser apto: %+v", carlos.EvaluacionIdoneidad)
 	}
-	if maria.EsApto || maria.EvaluacionIdoneidad == nil || !maria.EvaluacionIdoneidad.DescarteTemprano ||
+	if maria.EsApto || maria.EvaluacionIdoneidad == nil || maria.EvaluacionIdoneidad.DescarteTemprano ||
 		!strings.Contains(maria.EvaluacionIdoneidad.MotivosDescarte[0], "Género") {
-		t.Errorf("María debía descartarse por género sin consultas: %+v", maria.EvaluacionIdoneidad)
+		t.Errorf("María debía analizarse y quedar en semillero por género: %+v", maria.EvaluacionIdoneidad)
 	}
 	if juan.EsApto || juan.EvaluacionIdoneidad == nil || juan.EvaluacionIdoneidad.Clasificacion != modelos.ClasificacionSemillero ||
 		!strings.Contains(juan.EvaluacionIdoneidad.MotivosDescarte[0], "C2 o C3") {
 		t.Errorf("Juan debía quedar para semillero por licencia: %+v", juan.EvaluacionIdoneidad)
 	}
 	if carlos.EvaluacionIdoneidad == nil || carlos.EvaluacionIdoneidad.Clasificacion != modelos.ClasificacionReclutadoP1 ||
-		maria.EvaluacionIdoneidad.Clasificacion != modelos.ClasificacionDescartado {
+		maria.EvaluacionIdoneidad.Clasificacion != modelos.ClasificacionSemillero {
 		t.Errorf("clasificaciones: Carlos %+v, María %+v", carlos.EvaluacionIdoneidad, maria.EvaluacionIdoneidad)
 	}
-	// El género descarta sin consultas (María no gasta ninguna). Lo que solo deja para semillero (la licencia
-	// de Juan) no detiene la búsqueda: los dos hombres pasan por ADRES, RUNT y SIMIT.
-	if llamadasAdres.Load() != 2 || llamadasRunt.Load() != 2 || llamadasSimit.Load() != 2 {
-		t.Errorf("consultas adres=%d runt=%d simit=%d (esperado 2/2/2)", llamadasAdres.Load(), llamadasRunt.Load(), llamadasSimit.Load())
+	// Género no descarta temprano: los tres candidatos pasan por ADRES, RUNT y SIMIT.
+	if llamadasAdres.Load() != 3 || llamadasRunt.Load() != 3 || llamadasSimit.Load() != 3 {
+		t.Errorf("consultas adres=%d runt=%d simit=%d (esperado 3/3/3)", llamadasAdres.Load(), llamadasRunt.Load(), llamadasSimit.Load())
 	}
 
 	// Reconectar con el último id: ya recibió todo, 204 para que EventSource no reintente.

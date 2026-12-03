@@ -922,17 +922,17 @@ func (a *Analizador) procesar(ctx, ctxPortal context.Context, c, previoFallido *
 	if generoOK {
 		a.etapa(c, "genero", estadoOK, genero+origenGenero, 0)
 	} else {
-		a.etapa(c, "genero", estadoRechazado, agentes.MotivoGenero(genero+origenGenero, reglas), 0)
+		a.etapa(c, "genero", estadoSemillero, agentes.MotivoGenero(genero+origenGenero, reglas), 0)
 	}
 
-	simulada := generoOK && a.opts.SimularSinCedula != nil && a.opts.SimularSinCedula(c.Nombre, c.Cedula)
+	simulada := a.opts.SimularSinCedula != nil && a.opts.SimularSinCedula(c.Nombre, c.Cedula)
 	sinCedula := len(soloDigitos(c.Cedula)) < 6 || simulada
 
 	// Sin cédula en la ficha ni en la hoja de vida: antes de molestar al candidato se mira si la
 	// misma persona ya se postuló y la dejó. Esa cédula no se da por buena sin comprobar que
 	// ADRES la entrega a alguien con el mismo nombre.
 	verificarIdentidad := previoFallido != nil && strings.HasPrefix(previoFallido.ErrorProceso, modelos.PrefijoSinConfirmar)
-	if sinCedula && generoOK && !simulada { // la simulada no busca en otras postulaciones: debe pasar por el formulario
+	if sinCedula && !simulada { // la simulada no busca en otras postulaciones: debe pasar por el formulario
 		if cedula := a.cedulaDePostulacionPrevia(c); cedula != "" {
 			c.Cedula, sinCedula, verificarIdentidad = cedula, false, true
 		}
@@ -954,27 +954,17 @@ func (a *Analizador) procesar(ctx, ctxPortal context.Context, c, previoFallido *
 		}
 	}
 
-	// La consulta completa no descarta, pero tampoco se le pide la cédula a quien las reglas ya
-	// excluyen: solo se pausa a quien pasaría el género.
-	if a.opts.Completo && !verificarIdentidad && !(sinCedula && generoOK) {
+	// La consulta completa analiza todas las fuentes siempre que ya exista cédula.
+	if a.opts.Completo && !verificarIdentidad && !sinCedula {
 		a.aplicarValidacionesVigentes(ctx, c)
 		a.analizarCompleto(ctx, c, carpetaOferta, acum)
 		return
 	}
 
-	// Descarte temprano: se corta en la primera regla que falla, de la más barata a la más cara.
-	if !generoOK {
-		a.descartar(c, carpetaOferta, acum, nil, agentes.MotivoGenero(genero, reglas))
-		return
-	}
+	// Género y edad fuera de rango no descartan temprano: la persona igual se analiza y clasifica en semillero.
 	if sinCedula {
 		// No es un rechazo: falta un dato que solo el candidato puede dar. Se pausa y se le pide.
 		a.pausarPorDatos(c, carpetaOferta, acum)
-		return
-	}
-
-	if nivel, motivo := a.clasif.ReglasDe(c).NivelEdad(c.Edad); nivel == modelos.NivelDescarte {
-		a.descartar(c, carpetaOferta, acum, nil, motivo)
 		return
 	}
 
@@ -1093,11 +1083,6 @@ func (a *Analizador) aplicarValidacionesVigentes(ctx context.Context, c *modelos
 // continuarDesdeCedula aplica las reglas que dependen de la cédula y luego las consultas informativas.
 // Omite consultar portales externos para etapas que ya tengan un resultado válido reutilizable.
 func (a *Analizador) continuarDesdeCedula(ctx context.Context, c *modelos.Candidato, carpetaOferta string, acum *acumuladorResultados, verificarIdentidad bool) {
-	// La edad es la de la ficha de Computrabajo o la del formulario: se revisa antes de gastar consultas.
-	if nivel, motivo := a.clasif.ReglasDe(c).NivelEdad(c.Edad); nivel == modelos.NivelDescarte {
-		a.descartar(c, carpetaOferta, acum, nil, motivo)
-		return
-	}
 	var reintegro resultadoEtapa
 	if resultadoValidoParaReuso(c, "reintegro") {
 		estado, cumple, detalle := evaluarEtapaReintegro(c)

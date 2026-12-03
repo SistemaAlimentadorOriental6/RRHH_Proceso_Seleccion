@@ -172,10 +172,10 @@ func TestSinCedulaSePausaEnVezDeDescartar(t *testing.T) {
 		t.Errorf("sin correo ni celular debe quedar sin_contacto: %+v", pedro)
 	}
 
-	// A quien las reglas ya excluyen por género no se le pide nada.
+	// Aunque el género no cumpla, igual se analiza: si le falta la cédula se pausa para pedirla.
 	maria := p.guardado("Maria Lopez")
-	if maria == nil || maria.EstadoProceso != "" || !maria.EvaluacionIdoneidad.DescarteTemprano {
-		t.Errorf("Maria se descarta por género, sin pedirle datos: %+v", maria)
+	if maria == nil || maria.EstadoProceso != modelos.EstadoEsperandoDatos {
+		t.Errorf("Maria sin cédula debía pausarse en esperando_datos: %+v", maria)
 	}
 
 	// Quien tiene cédula sigue el camino de siempre.
@@ -189,8 +189,8 @@ func TestSinCedulaSePausaEnVezDeDescartar(t *testing.T) {
 	// Se dejó constancia de la pausa de Carlos y de Pedro (y de nadie más), con lo que se probó.
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if len(p.pausas) != 2 {
-		t.Fatalf("pausas registradas = %d; quería 2", len(p.pausas))
+	if len(p.pausas) != 3 {
+		t.Fatalf("pausas registradas = %d; quería 3", len(p.pausas))
 	}
 	c := p.pausas[0]
 	if c.candidato.Nombre != "Carlos Perez" || c.pausa.Correo != "carlos@mail.com" || c.pausa.Telefono != "3112345678" ||

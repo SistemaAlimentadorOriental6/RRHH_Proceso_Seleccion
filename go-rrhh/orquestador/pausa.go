@@ -68,6 +68,8 @@ func documentosHojaDeVida(c *modelos.Candidato, materializar bool) []string {
 			texto, err = utilidades.ExtraerTextoPDF(ruta)
 		case ".docx":
 			texto, err = utilidades.ExtraerTextoDocx(ruta)
+		case ".doc":
+			texto, err = utilidades.ExtraerTextoDoc(ruta)
 		}
 		if err == nil && texto != "" && !yaIncluido(strings.Join(partes, "\n"), texto) {
 			partes = append(partes, texto)

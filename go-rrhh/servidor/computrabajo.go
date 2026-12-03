@@ -214,6 +214,9 @@ func (c *ControladorRRHH) consultarCuenta(ctx context.Context, cuenta int, conta
 }
 
 func (c *ControladorRRHH) consultarCuentaAviso(ctx context.Context, cuenta int, contar bool, vistas map[string]bool, alContar func(id string, total *int, estado, errMsg string)) ([]ofertaConConteo, error) {
+	if err := c.AlertaPortal(cuenta); err != nil {
+		return nil, err
+	}
 	if err := c.entrarCuenta(ctx, cuenta); err != nil {
 		return nil, err
 	}

@@ -382,8 +382,8 @@ func primero(textos ...string) string {
 }
 
 // Evaluar aplica todas las reglas al candidato consolidado, con sus reglas, y lo clasifica:
-//   - descartado: género no aceptado, mayor a la edad tope, reintegro no aceptado, incidentes o SIMIT > $2.000.000
-//   - semillero: no cumple la edad mínima, la EPS, el RUNT o el SIMIT (hasta $2.000.000), sin nada que lo descarte
+//   - descartado: reintegro no aceptado, incidentes o SIMIT > $2.000.000
+//   - semillero: no cumple género, edad, EPS, RUNT o SIMIT (hasta $2.000.000), sin nada que lo descarte
 //   - reclutado P1: cumple todo
 func (ac *AgenteClasificador) Evaluar(c *modelos.Candidato) *modelos.EvaluacionIdoneidad {
 	// El género ya lo decidió el flujo (diccionario, perfil o IA): no se vuelve a adivinar aquí.
@@ -400,7 +400,7 @@ func (ac *AgenteClasificador) Evaluar(c *modelos.Candidato) *modelos.EvaluacionI
 
 	var descartes, semilleros, semillero []string
 	if !cumpleGenero {
-		descartes = append(descartes, MotivoGenero(genero, reglas))
+		semilleros, semillero = append(semilleros, MotivoGenero(genero, reglas)), append(semillero, "genero")
 	}
 	switch nivel, motivo := reglas.NivelEdad(c.Edad); nivel {
 	case modelos.NivelDescarte:

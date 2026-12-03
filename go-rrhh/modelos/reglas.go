@@ -56,14 +56,14 @@ func (r *ReglasIdoneidad) GeneroRequerido() string {
 	return strings.Join(nombres, " o ")
 }
 
-// NivelEdad clasifica la edad: mayor al tope descarta; menor a la mínima deja para semillero (todavía puede
-// llegar a la edad). Una edad desconocida cumple: no se inventa.
+// NivelEdad clasifica la edad: fuera de rango (menor a la mínima o mayor al tope) deja para semillero
+// para que la persona igual se analice completa. Una edad desconocida cumple: no se inventa.
 func (r *ReglasIdoneidad) NivelEdad(edad int) (nivel, motivo string) {
 	switch {
 	case edad <= 0 || r.EdadMaxima <= 0:
 		return NivelCumple, ""
 	case edad > r.EdadMaxima:
-		return NivelDescarte, fmt.Sprintf("Edad (%d años) mayor al tope de contratación (%d años)", edad, r.EdadMaxima)
+		return NivelSemillero, fmt.Sprintf("Edad (%d años) mayor al tope de contratación (%d años)", edad, r.EdadMaxima)
 	case edad < r.EdadMinima:
 		return NivelSemillero, fmt.Sprintf("Edad (%d años) menor a la mínima de contratación (%d años)", edad, r.EdadMinima)
 	}

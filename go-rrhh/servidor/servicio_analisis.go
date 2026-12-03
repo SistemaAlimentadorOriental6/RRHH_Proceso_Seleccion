@@ -169,13 +169,20 @@ func (t *trabajoEnVivo) dto() JobAnalisisV2 {
 	}
 }
 
+// SincronizadorOfertasGrupo actualiza el catálogo de ofertas del portal al iniciar el análisis de un grupo.
+type SincronizadorOfertasGrupo interface {
+	SincronizarAhora(ctx context.Context, contar bool) error
+}
+
 type estadoColaGrupo struct {
-	slug       string
-	miembros   map[string]bool
-	opciones   orquestador.OpcionesAnalisis
-	solicitado string
-	pendientes []modelos.OfertaLaboral
-	cancelada  bool
+	slug                 string
+	miembros             map[string]bool
+	opciones             orquestador.OpcionesAnalisis
+	solicitado           string
+	pendientes           []modelos.OfertaLaboral
+	analizadas           map[string]bool
+	pendienteSincronizar bool
+	cancelada            bool
 	// cuentaAnterior es la cuenta de la última vacante del portal iniciada (-1: ninguna todavía).
 	cuentaAnterior int
 }
@@ -195,6 +202,7 @@ type ServicioAnalisis struct {
 	jobExternoActivo func() *JobAnalisis
 	wg               *sync.WaitGroup
 	politica         PoliticaAccesoPortal // nil: Computrabajo cerrado (falla cerrado)
+	sincronizador    SincronizadorOfertasGrupo
 	ahora            func() time.Time
 	dirMovimientos   string // capturas de los análisis manuales; vacío: no se graba
 	// pausaCambioCuenta se espera en la cola del grupo antes de pasar a otra cuenta del portal.
@@ -254,6 +262,13 @@ func NuevoServicioAnalisis(
 func (s *ServicioAnalisis) ConPoliticaAcceso(p PoliticaAccesoPortal, ahora func() time.Time) {
 	s.mu.Lock()
 	s.politica, s.ahora = p, ahora
+	s.mu.Unlock()
+}
+
+// ConSincronizadorOfertas inyecta el sincronizador de ofertas para descubrir vacantes nuevas al analizar un grupo.
+func (s *ServicioAnalisis) ConSincronizadorOfertas(sinc SincronizadorOfertasGrupo) {
+	s.mu.Lock()
+	s.sincronizador = sinc
 	s.mu.Unlock()
 }
 
@@ -571,18 +586,21 @@ func (s *ServicioAnalisis) IniciarAnalisisGrupo(ctx context.Context, slugGrupo s
 	for i, o := range pendientes {
 		pendIDs[i] = o.ID
 	}
-	if creado && len(pendientes) > 0 {
-		s.mu.Lock()
+	s.mu.Lock()
+	sincGrupo := s.sincronizador != nil && (s.puerta == nil || !s.puerta.ComputrabajoDesactivado())
+	if creado && (len(pendientes) > 0 || sincGrupo) {
 		s.colaGrupo = &estadoColaGrupo{
-			slug:           slugGrupo,
-			miembros:       idsMiembros,
-			opciones:       opts,
-			solicitado:     solicitadoPor,
-			pendientes:     pendientes,
-			cuentaAnterior: cuentaPortal(primera),
+			slug:                 slugGrupo,
+			miembros:             idsMiembros,
+			opciones:             opts,
+			solicitado:           solicitadoPor,
+			pendientes:           pendientes,
+			analizadas:           map[string]bool{strings.ToUpper(primera.ID): true},
+			pendienteSincronizar: sincGrupo,
+			cuentaAnterior:       cuentaPortal(primera),
 		}
-		s.mu.Unlock()
 	}
+	s.mu.Unlock()
 
 	return RespuestaInicioAnalisisGrupoV2{
 		Creado:            creado,
@@ -1062,10 +1080,25 @@ func (s *ServicioAnalisis) avanzarColaGrupoSiAplica(jobTerminadoID string, cuent
 	cola := s.colaGrupo
 	alerta := bloqueoPortalEn(nil, errMsg)
 	bloqueoGlobal := alertaAfectaTodasLasCuentas(alerta)
-	if cola == nil || cola.cancelada || estadoFinal == jobCancelado || bloqueoGlobal || s.baseCtx.Err() != nil || len(cola.pendientes) == 0 {
+	if cola == nil || cola.cancelada || estadoFinal == jobCancelado || bloqueoGlobal || s.baseCtx.Err() != nil || (len(cola.pendientes) == 0 && !cola.pendienteSincronizar) {
 		s.colaGrupo = nil
 		s.mu.Unlock()
 		return
+	}
+	if cola.pendienteSincronizar {
+		cola.pendienteSincronizar = false
+		sinc := s.sincronizador
+		slug := cola.slug
+		s.mu.Unlock()
+		s.sincronizarYActualizarColaGrupo(cola, sinc, slug)
+		s.mu.Lock()
+		if s.colaGrupo != cola || cola.cancelada || s.baseCtx.Err() != nil || len(cola.pendientes) == 0 {
+			if s.colaGrupo == cola {
+				s.colaGrupo = nil
+			}
+			s.mu.Unlock()
+			return
+		}
 	}
 	// Si una cuenta específica fue detenida (Account/Used o verificación), omitimos las vacantes
 	// restantes de esa misma cuenta y seguimos con las demás cuentas activas del grupo.
@@ -1092,6 +1125,10 @@ func (s *ServicioAnalisis) avanzarColaGrupoSiAplica(jobTerminadoID string, cuent
 	}
 	siguiente := cola.pendientes[0]
 	cola.pendientes = cola.pendientes[1:]
+	if cola.analizadas == nil {
+		cola.analizadas = map[string]bool{}
+	}
+	cola.analizadas[strings.ToUpper(siguiente.ID)] = true
 	opts := cola.opciones
 	solicitado := cola.solicitado
 	var pausa time.Duration
@@ -1109,6 +1146,83 @@ func (s *ServicioAnalisis) avanzarColaGrupoSiAplica(jobTerminadoID string, cuent
 		s.mu.Lock()
 		s.colaGrupo = nil
 		s.mu.Unlock()
+	}
+}
+
+
+// sincronizarYActualizarColaGrupo descubre ofertas nuevas en Computrabajo y las incorpora a la cola activa del grupo.
+func (s *ServicioAnalisis) sincronizarYActualizarColaGrupo(cola *estadoColaGrupo, sinc SincronizadorOfertasGrupo, slug string) {
+	if sinc == nil {
+		return
+	}
+	ctxSinc, cancelSinc := context.WithTimeout(s.baseCtx, timeoutVacantesComputrabajo*2)
+	defer cancelSinc()
+	if err := sinc.SincronizarAhora(ctxSinc, false); err != nil {
+		log.Printf("[!] Grupo %q: sincronización previa de ofertas con alerta: %v", slug, err)
+	}
+
+	s.mu.Lock()
+	catalogoDB := s.catalogoDB
+	s.mu.Unlock()
+	if catalogoDB == nil || s.grupos == nil {
+		return
+	}
+	ctxDB, cancelDB := context.WithTimeout(context.WithoutCancel(s.baseCtx), plazoLecturaBase)
+	defer cancelDB()
+	vacantes, err := catalogoDB.CatalogoVacantes(ctxDB, false, "todos")
+	if err != nil {
+		log.Printf("[!] Grupo %q: no se pudo recargar catálogo tras sincronizar: %v", slug, err)
+		return
+	}
+	def, ok := s.grupos.ResolverGrupo(slug, vacantes)
+	if !ok {
+		return
+	}
+	enfriadas := s.reiniciarCortacircuitos()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.colaGrupo != cola || cola.cancelada {
+		return
+	}
+	yaEnCola := map[string]bool{}
+	for id := range cola.analizadas {
+		yaEnCola[id] = true
+	}
+	for _, p := range cola.pendientes {
+		yaEnCola[strings.ToUpper(p.ID)] = true
+	}
+	agregadas := 0
+	for _, m := range def.Miembros {
+		if m.Excluida || !m.ActivaPortal || m.Origen == "correo" || m.Origen == "carpeta" {
+			continue
+		}
+		idMay := strings.ToUpper(m.ID)
+		if yaEnCola[idMay] {
+			continue
+		}
+		urlCand := strings.TrimSpace(m.URLCandidatos)
+		if !urlPortalValida(urlCand) {
+			continue
+		}
+		o := modelos.OfertaLaboral{
+			ID:            m.ID,
+			Titulo:        m.Titulo,
+			URLCandidatos: urlCand,
+			Cuenta:        m.CuentaIndice,
+		}
+		if enfriadas[cuentaPortal(o)] != nil {
+			continue
+		}
+		cola.pendientes = append(cola.pendientes, o)
+		cola.miembros[idMay] = true
+		cola.miembros[strings.ToUpper(m.IDClave)] = true
+		yaEnCola[idMay] = true
+		agregadas++
+	}
+	if agregadas > 0 {
+		sort.SliceStable(cola.pendientes, func(i, j int) bool { return cuentaPortal(cola.pendientes[i]) < cuentaPortal(cola.pendientes[j]) })
+		log.Printf("[+] Grupo %q: %d oferta(s) nueva(s) de Computrabajo agregada(s) a la cola de análisis", slug, agregadas)
 	}
 }
 

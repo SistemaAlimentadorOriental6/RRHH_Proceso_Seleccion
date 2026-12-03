@@ -30,7 +30,8 @@ const (
 	// maxBytesCV limita el tamaño de una hoja de vida descargada (evita llenar memoria/disco).
 	maxBytesCV = 25 << 20
 	// maxPaginasOferta evita bucles infinitos si la paginación genera enlaces circulares.
-	maxPaginasOferta = 60
+	maxPaginasOferta  = 60
+	maxPaginasOfertas = 20
 	// maxPasosCarga es el tope de scrolls/clics de "cargar más" por página.
 	maxPasosCarga = 40
 )
@@ -533,7 +534,7 @@ func (a *AgenteComputrabajo) estaEnPanelOfertas(ses context.Context) bool {
 	return u.Scheme == destino.Scheme && strings.EqualFold(u.Host, destino.Host) && ruta(u.Path) == ruta(destino.Path)
 }
 
-// ObtenerOfertasActivas extrae la lista de ofertas vigentes en la plataforma.
+// ObtenerOfertasActivas extrae todas las ofertas activas recorriendo la paginación de /Company/Offers.
 func (a *AgenteComputrabajo) ObtenerOfertasActivas(ctx context.Context) ([]modelos.OfertaLaboral, error) {
 	scriptExtraerOfertas := `
 		(() => {
@@ -546,7 +547,6 @@ func (a *AgenteComputrabajo) ObtenerOfertasActivas(ctx context.Context) ([]model
 				const titEl = art.querySelector('.test_offername') || art.querySelector('span[data-offer-title] a');
 				const titulo = titEl ? titEl.innerText.trim() : 'Oferta';
 
-				// Seleccionar el enlace directo de la oferta que lleva a los postulados (Match)
 				let linkCandidatos = art.querySelector('a[href*="Match"]');
 				if (!linkCandidatos) {
 					linkCandidatos = art.querySelector('a[href*="oi="]');
@@ -560,10 +560,6 @@ func (a *AgenteComputrabajo) ObtenerOfertasActivas(ctx context.Context) ([]model
 
 				const mId = href.match(/[?&]oi=([^&#]+)/i);
 
-				// Inscritos visibles en la tarjeta: solo un elemento cuyo texto completo sea
-				// "N inscritos/candidatos/postulados" (o el número suelto del enlace al listado);
-				// frases como "3 candidatos nuevos" no cuentan.
-				// shortcut: heurística sin muestra real del DOM de /Company/Offers; validar con una captura.
 				let inscritos = null;
 				const reConteo = /^\s*(\d[\d.]*)\s*(inscritos?|candidatos?|postulados?|hojas de vida)\s*$/i;
 				for (const el of art.querySelectorAll('a, span, strong, b, p, li, div')) {
@@ -579,67 +575,131 @@ func (a *AgenteComputrabajo) ObtenerOfertasActivas(ctx context.Context) ([]model
 					inscritos: inscritos
 				});
 			}
-			return ofertas;
+
+			const actual = new URL(window.location.href);
+			const sinHash = (u) => {
+				const c = new URL(u.href);
+				c.hash = '';
+				return c.href;
+			};
+			const claveActual = sinHash(actual);
+			const otrasPaginas = [];
+			const paginadores = Array.from(document.querySelectorAll('.pagination a, .pages a, a[href*="p="], a[href*="page="]'));
+			for (const p of paginadores) {
+				const href = (p.getAttribute('href') || '').trim();
+				if (!href || href.startsWith('javascript') || href.startsWith('#')) continue;
+				let u;
+				try { u = new URL(href, window.location.href); } catch (e) { continue; }
+				if (u.pathname.toLowerCase() !== actual.pathname.toLowerCase()) continue;
+				if (!u.searchParams.has('p') && !u.searchParams.has('page')) continue;
+				const clave = sinHash(u);
+				if (clave !== claveActual && !otrasPaginas.includes(clave)) {
+					otrasPaginas.push(clave);
+				}
+			}
+
+			return { ofertas: ofertas, otras_paginas: otrasPaginas };
 		})()
 	`
 
-	ses := a.sesion()
-	var leidas []struct {
+	type ofertaLeida struct {
 		modelos.OfertaLaboral
 		Inscritos *int `json:"inscritos"`
 	}
-	err := reintentar(ctx, 2, 2*time.Second, func(intento int) error {
-		observacion, cancelar := context.WithCancel(ses)
-		defer cancelar()
-		detener := context.AfterFunc(ctx, cancelar)
-		defer detener()
-
-		// Si AsegurarAutenticacion acaba de aterrizar en /Company/Offers con el listado ya cargado,
-		// reutilizamos el DOM actual en lugar de disparar una recarga redundante al portal.
-		yaEnOfertas := intento == 1 && a.estaEnPanelOfertas(observacion)
-		if !yaEnOfertas {
-			if err := a.navegar(observacion, a.cfg.URLOfertas); err != nil {
-				return err
-			}
-			login, err := a.esperarPanel(observacion, true)
-			if err != nil {
-				return err
-			}
-			if login {
-				return a.verificarPagina(observacion)
-			}
-		}
-		esperarCondicion(observacion, `document.querySelectorAll('article.listacheckbox').length > 0`, 15*time.Second, 400*time.Millisecond)
-		if err := a.verificarPagina(observacion); err != nil {
-			return err
-		}
-		registrarMovimiento(ctx, ses, "ct_ofertas")
-		return chromedp.Run(observacion, chromedp.Evaluate(scriptExtraerOfertas, &leidas))
-	})
-	if err != nil {
-		// Un bucle de redirecciones es una sesión dañada (cookies viejas): se borran y se pide iniciar
-		// sesión de nuevo en vez de fallar para siempre con el mismo perfil.
-		if strings.Contains(err.Error(), "ERR_TOO_MANY_REDIRECTS") {
-			_ = chromedp.Run(ses, network.ClearBrowserCookies())
-			a.invalidarVerificacion()
-			return nil, fmt.Errorf("error al obtener ofertas activas (%v): %w", err, ErrSesionExpirada)
-		}
-		return nil, fmt.Errorf("error al obtener ofertas activas: %w", err)
+	type paginaOfertas struct {
+		Ofertas      []ofertaLeida `json:"ofertas"`
+		OtrasPaginas []string      `json:"otras_paginas"`
 	}
 
-	ofertas := make([]modelos.OfertaLaboral, 0, len(leidas))
+	ses := a.sesion()
+	cola := []string{a.cfg.URLOfertas}
+	visitadas := map[string]bool{}
+	vistasOfertas := map[string]bool{}
+	var ofertas []modelos.OfertaLaboral
 	conteos := make(map[string]int)
-	for _, o := range leidas {
-		ofertas = append(ofertas, o.OfertaLaboral)
-		if o.Inscritos != nil && *o.Inscritos >= 0 && o.ID != "" {
-			conteos[o.ID] = *o.Inscritos
+
+	for idx := 0; idx < len(cola) && len(visitadas) < maxPaginasOfertas; idx++ {
+		pagina := cola[idx]
+		if visitadas[pagina] {
+			continue
+		}
+		visitadas[pagina] = true
+		if len(visitadas) > 1 {
+			if err := a.limitador.Esperar(ctx, PausaPagina); err != nil {
+				return nil, err
+			}
+		}
+
+		var res paginaOfertas
+		err := reintentar(ctx, 2, 2*time.Second, func(intento int) error {
+			observacion, cancelar := context.WithCancel(ses)
+			defer cancelar()
+			detener := context.AfterFunc(ctx, cancelar)
+			defer detener()
+
+			yaEnOfertas := idx == 0 && intento == 1 && a.estaEnPanelOfertas(observacion)
+			if !yaEnOfertas {
+				if err := a.navegar(observacion, pagina); err != nil {
+					return err
+				}
+				login, err := a.esperarPanel(observacion, true)
+				if err != nil {
+					return err
+				}
+				if login {
+					return a.verificarPagina(observacion)
+				}
+			}
+			esperarCondicion(observacion, `document.querySelectorAll('article.listacheckbox').length > 0`, 15*time.Second, 400*time.Millisecond)
+			if err := a.verificarPagina(observacion); err != nil {
+				return err
+			}
+			if idx == 0 {
+				registrarMovimiento(ctx, ses, "ct_ofertas")
+			}
+			return chromedp.Run(observacion, chromedp.Evaluate(scriptExtraerOfertas, &res))
+		})
+		if err != nil {
+			if strings.Contains(err.Error(), "ERR_TOO_MANY_REDIRECTS") {
+				_ = chromedp.Run(ses, network.ClearBrowserCookies())
+				a.invalidarVerificacion()
+				return nil, fmt.Errorf("error al obtener ofertas activas (%v): %w", err, ErrSesionExpirada)
+			}
+			if idx == 0 || ctx.Err() != nil || esErrorPortal(err) {
+				return nil, fmt.Errorf("error al obtener ofertas activas: %w", err)
+			}
+			fmt.Printf("[!] No se pudo leer página %d de ofertas (%s): %v\n", len(visitadas), pagina, err)
+			break
+		}
+
+		for _, o := range res.Ofertas {
+			clave := strings.ToLower(strings.TrimSpace(o.ID))
+			if clave == "" {
+				clave = strings.ToLower(strings.TrimSpace(o.URLCandidatos))
+			}
+			if clave != "" && vistasOfertas[clave] {
+				continue
+			}
+			if clave != "" {
+				vistasOfertas[clave] = true
+			}
+			ofertas = append(ofertas, o.OfertaLaboral)
+			if o.Inscritos != nil && *o.Inscritos >= 0 && o.ID != "" {
+				conteos[o.ID] = *o.Inscritos
+			}
+		}
+		for _, siguiente := range res.OtrasPaginas {
+			if !visitadas[siguiente] {
+				cola = append(cola, siguiente)
+			}
 		}
 	}
+
 	a.muConteos.Lock()
 	a.conteos = conteos
 	a.muConteos.Unlock()
 
-	fmt.Printf("[+] Total ofertas activas detectadas: %d\n", len(ofertas))
+	fmt.Printf("[+] Total ofertas activas detectadas (%d páginas): %d\n", len(visitadas), len(ofertas))
 	return ofertas, nil
 }
 
@@ -1471,6 +1531,9 @@ func (a *AgenteComputrabajo) ExtraerDetalleCandidato(ctx context.Context, c *mod
 	}
 	if sinCedula() && strings.HasSuffix(strings.ToLower(c.RutaCVOriginal), ".docx") {
 		intento("texto_docx", cedulaEnTexto(textoDe(c.RutaCVOriginal, utilidades.ExtraerTextoDocx)))
+	}
+	if sinCedula() && strings.HasSuffix(strings.ToLower(c.RutaCVOriginal), ".doc") {
+		intento("texto_doc", cedulaEnTexto(textoDe(c.RutaCVOriginal, utilidades.ExtraerTextoDoc)))
 	}
 	if sinCedula() && c.RutaPerfilPDF != "" {
 		intento("texto_pdf_perfil", cedulaEnTexto(textoDe(c.RutaPerfilPDF, utilidades.ExtraerTextoPDF)))

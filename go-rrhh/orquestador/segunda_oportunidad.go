@@ -52,6 +52,9 @@ func MotivoSigueDescartado(c *modelos.Candidato, reglas *modelos.ReglasIdoneidad
 	case modelos.NivelDescarte:
 		return SigueEdad
 	case modelos.NivelSemillero:
+		if reglas.EdadMaxima > 0 && c.Edad > reglas.EdadMaxima {
+			return SigueEdad
+		}
 		return SigueEdadMinima
 	}
 	// Reintegro: el resultado de Administremos o, si se evaluó antes de guardarlo, el motivo del descarte.

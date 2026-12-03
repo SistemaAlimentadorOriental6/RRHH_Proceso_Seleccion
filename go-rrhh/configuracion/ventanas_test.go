@@ -68,7 +68,7 @@ func TestRitmoComputrabajo(t *testing.T) {
 	r := ritmoComputrabajo()
 	if r.PausaPagina != (RangoPausa{2000 * ms, 4500 * ms}) || r.PausaFicha != (RangoPausa{3000 * ms, 6500 * ms}) ||
 		r.PausaVacante != (RangoPausa{6000 * ms, 12000 * ms}) || r.PausaCarga != (RangoPausa{900 * ms, 2200 * ms}) ||
-		r.UmbralConocidos != 15 || r.CategoriasCF != nil {
+		r.UmbralConocidos != 0 || r.CategoriasCF != nil {
 		t.Fatalf("ritmo por defecto inesperado: %+v", r)
 	}
 

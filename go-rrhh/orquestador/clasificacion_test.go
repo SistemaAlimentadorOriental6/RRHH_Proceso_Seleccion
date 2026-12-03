@@ -61,7 +61,7 @@ func TestClasificacionDelEvaluador(t *testing.T) {
 	}{
 		{"cumple todo", func(*modelos.Candidato) {}, modelos.ClasificacionReclutadoP1, nil},
 		{"menor a la edad mínima", func(c *modelos.Candidato) { c.Edad = 20 }, modelos.ClasificacionSemillero, []string{"edad"}},
-		{"mayor a la edad tope", func(c *modelos.Candidato) { c.Edad = 50 }, modelos.ClasificacionDescartado, nil},
+		{"mayor a la edad tope", func(c *modelos.Candidato) { c.Edad = 50 }, modelos.ClasificacionSemillero, []string{"edad"}},
 		{"EPS no aceptada", func(c *modelos.Candidato) { c.ResultadoAdres.EPS = "COOSALUD EPS S.A." }, modelos.ClasificacionSemillero, []string{"adres"}},
 		{"sin licencia aceptada", func(c *modelos.Candidato) { c.ResultadoRunt.Licencias[0].Categorias = []string{"B1"} }, modelos.ClasificacionSemillero, []string{"runt"}},
 		{"poco tiempo en el RUNT", func(c *modelos.Candidato) { c.ResultadoRunt.FechaInscripcion = "2099-01-01" }, modelos.ClasificacionSemillero, []string{"runt"}},
@@ -88,7 +88,7 @@ func TestClasificacionDelEvaluador(t *testing.T) {
 			c.ResultadoAdres.EPS = "COOSALUD EPS S.A."
 			c.ResultadoSarlaft = &modelos.ResultadoSarlaft{Alerta: true, Detalles: "Coincidencia"}
 		}, modelos.ClasificacionDescartado, []string{"adres"}},
-		{"mujer cuando solo se aceptan hombres", func(c *modelos.Candidato) { c.Genero = "Mujer" }, modelos.ClasificacionDescartado, nil},
+		{"mujer cuando solo se aceptan hombres", func(c *modelos.Candidato) { c.Genero = "Mujer" }, modelos.ClasificacionSemillero, []string{"genero"}},
 	}
 	for _, caso := range casos {
 		c := candidatoQueCumple()
@@ -157,9 +157,9 @@ func TestFlujoSigueHastaCompletarConSemillero(t *testing.T) {
 		// Semillero en RUNT y luego SIMIT por encima del tope: se descarta ahí, conservando lo de semillero.
 		{"SIMIT descarta", 30, fuentesContadas{runt: runtSinLicencia, simit: simitAlto, procu: sinAntecedentes},
 			modelos.ClasificacionDescartado, []string{"runt"}, "adres runt simit"},
-		// Mayor a la edad tope: se descarta sin gastar consultas.
+		// Mayor a la edad tope: igual se analiza completo y queda para semillero.
 		{"mayor a la edad tope", 55, fuentesContadas{runt: runtOK, simit: simitOK, procu: sinAntecedentes},
-			modelos.ClasificacionDescartado, nil, ""},
+			modelos.ClasificacionSemillero, []string{"edad"}, "adres runt simit procuraduria"},
 		{"incidentes", 30, fuentesContadas{runt: runtSinLicencia, simit: simitOK, procu: conAntecedentes},
 			modelos.ClasificacionDescartado, []string{"runt"}, "adres runt simit procuraduria"},
 	}
