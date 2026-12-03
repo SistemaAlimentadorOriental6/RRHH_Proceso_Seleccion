@@ -10,6 +10,7 @@
     CandidatoEnVivo,
     ElementoCatalogoVista,
     FiltroVisto,
+    FiltroComunicado,
     OrdenCandidatos,
   } from "../contratos/modelosCandidatos";
   import {
@@ -67,6 +68,7 @@
   }
 
   let orden = $state<OrdenCandidatos>("ultimo_analisis");
+  let comunicado = $state<FiltroComunicado>("todos");
   const visto: FiltroVisto = "todos"; // se cargan todos y la vista los separa en «No leídos» y «Vistos»
 
   const LIMITE_ANALISIS = 0;
@@ -146,10 +148,23 @@
       void almacenCandidatosVacante.cargarLista(alcance, {
         orden,
         visto,
+        comunicado,
         analisisActivo: analisisActivoEnAlcanceActual,
       });
     });
   });
+
+  function cambiarComunicado(nuevo: FiltroComunicado): void {
+    comunicado = nuevo;
+    if (idVacanteFiltrada) {
+      void almacenCandidatosVacante.cargarLista(idVacanteFiltrada, {
+        orden,
+        visto,
+        comunicado: nuevo,
+        analisisActivo: analisisActivoEnAlcanceActual,
+      });
+    }
+  }
 
   function alternarVisto(candidato: CandidatoEnVivo, valor: boolean): void {
     const persona = candidato.resultado?.persona_id;
@@ -163,6 +178,7 @@
       void almacenCandidatosVacante.cargarLista(idVacanteFiltrada, {
         orden: nuevoOrden,
         visto,
+        comunicado,
         analisisActivo: analisisActivoEnAlcanceActual,
       });
     }
@@ -415,6 +431,8 @@
     {idVacanteFiltrada}
     bind:textoBusqueda
     bind:orden
+    {comunicado}
+    alCambiarComunicado={cambiarComunicado}
     alActualizarCatalogo={() => void almacenVacantes.recargar(false)}
     {alVerTodasLasVacantes}
     alCambiarOrden={cambiarOrdenCandidatos}

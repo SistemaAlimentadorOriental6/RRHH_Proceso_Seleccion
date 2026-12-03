@@ -1,5 +1,6 @@
 # Secretos y entorno local
 .env
+.env.produccion.creo
 
 # Perfil de Chrome (cookies/sesión de Computrabajo) y binarios
 perfil_computrabajo*/

@@ -13,6 +13,7 @@
   import DesplegableTarjetas from "../../../compartido/componentes/DesplegableTarjetas.svelte";
   import type {
     FiltroVisto,
+    FiltroComunicado,
     OrdenCandidatos,
     ResumenKpis,
   } from "../contratos/modelosCandidatos";
@@ -47,6 +48,8 @@
     idVacanteFiltrada?: string | null;
     textoBusqueda?: string;
     orden?: OrdenCandidatos;
+    comunicado?: FiltroComunicado;
+    alCambiarComunicado?: (valor: FiltroComunicado) => void;
     visto?: FiltroVisto;
     alCambiarVisto?: (visto: FiltroVisto) => void;
     alActualizarCatalogo: () => void;
@@ -74,6 +77,8 @@
     idVacanteFiltrada = null,
     textoBusqueda = $bindable(""),
     orden = $bindable<OrdenCandidatos>("ultimo_analisis"),
+    comunicado = "todos",
+    alCambiarComunicado,
     visto = "todos",
     alCambiarVisto,
     alActualizarCatalogo,
@@ -115,6 +120,12 @@
       descripcion: "El score más bajo arriba",
       icono: ArrowDown01Icon,
     },
+  ];
+
+  const OPCIONES_COMUNICADO: { valor: FiltroComunicado; etiqueta: string }[] = [
+    { valor: "todos", etiqueta: "Todos" },
+    { valor: "comunicados", etiqueta: "Citados" },
+    { valor: "sin_comunicar", etiqueta: "Sin citar" },
   ];
 
   const OPCIONES_VISTO: { valor: FiltroVisto; etiqueta: string }[] = [
@@ -254,6 +265,21 @@
         subtitulo="Ordenar candidatos"
         ariaLabel="Ordenar candidatos"
       />
+    {/if}
+
+    {#if idVacanteFiltrada && alCambiarComunicado}
+      <div class="filtro-visto" role="group" aria-label="Filtrar por citación comunicada">
+        {#each OPCIONES_COMUNICADO as o (o.valor)}
+          <button
+            type="button"
+            class:activo={comunicado === o.valor}
+            aria-pressed={comunicado === o.valor}
+            onclick={() => alCambiarComunicado(o.valor)}
+          >
+            {o.etiqueta}
+          </button>
+        {/each}
+      </div>
     {/if}
 
     {#if idVacanteFiltrada && alCambiarVisto}

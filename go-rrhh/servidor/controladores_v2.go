@@ -155,6 +155,7 @@ func parsearConsultaCandidatos(r *http.Request, deduplicarDefecto bool, usuario 
 		Offset:            offset,
 		IncluirCV:         incluirCV,
 		Visto:             q.Get("visto"),
+		Comunicado:        q.Get("comunicado"),
 		UsuarioID:         usuario,
 	}, nil
 }

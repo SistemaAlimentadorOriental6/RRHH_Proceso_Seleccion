@@ -9,6 +9,7 @@ import type {
   FaseCandidato,
   FiltroCandidatos,
   FiltroVisto,
+  FiltroComunicado,
   IdEtapa,
   NivelLinea,
   OrdenCandidatos,
@@ -48,6 +49,7 @@ export interface OpcionesCargaCandidatos {
   busqueda?: string;
   orden?: OrdenCandidatos;
   visto?: FiltroVisto;
+  comunicado?: FiltroComunicado;
   limite?: number;
   deduplicarPersona?: boolean;
   incluirCv?: boolean;
@@ -111,6 +113,7 @@ export class AlmacenCandidatosVacante {
   busqueda = $state('');
   orden = $state<OrdenCandidatos>('defecto');
   visto = $state<FiltroVisto>('todos');
+  comunicado = $state<FiltroComunicado>('todos');
 
   private porIdentidad = new SvelteMap<string, CandidatoEnVivo>();
 
@@ -148,6 +151,7 @@ export class AlmacenCandidatosVacante {
     const busqueda = opciones.busqueda ?? '';
     const orden = opciones.orden ?? 'defecto';
     const visto = opciones.visto ?? 'todos';
+    const comunicado = opciones.comunicado ?? 'todos';
     const limite = opciones.limite ?? LIMITE_POR_DEFECTO;
     const incluirCv = opciones.incluirCv ?? false;
 
@@ -160,6 +164,7 @@ export class AlmacenCandidatosVacante {
       this.filtro === filtro &&
       this.busqueda === busqueda &&
       this.visto === visto &&
+      this.comunicado === comunicado &&
       this.orden === orden;
 
     this.controladorLista?.abort();
@@ -172,6 +177,7 @@ export class AlmacenCandidatosVacante {
     this.busqueda = busqueda;
     this.orden = orden;
     this.visto = visto;
+    this.comunicado = comunicado;
     this.limiteActual = limite;
     this.deduplicarActual = deduplicar;
     this.incluirCvActual = incluirCv;
@@ -199,6 +205,7 @@ export class AlmacenCandidatosVacante {
           busqueda: busqueda.trim() || undefined,
           orden,
           visto,
+          comunicado,
           limite,
           offset: 0,
           incluir_cv: incluirCv
@@ -267,6 +274,7 @@ export class AlmacenCandidatosVacante {
           busqueda: this.busqueda.trim() || undefined,
           orden: this.orden,
           visto: this.visto,
+          comunicado: this.comunicado,
           limite: this.limiteActual,
           offset: this.offsetActual,
           incluir_cv: this.incluirCvActual

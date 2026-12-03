@@ -95,6 +95,7 @@ type ConsultaCandidatos struct {
 	IncluirCV         bool
 	Visto             string // "" | todos | no_vistos | vistos (según las marcas de UsuarioID)
 	UsuarioID         string // quien consulta; "" = sin marcas
+	Comunicado        string // "" | todos | comunicados | sin_comunicar (¿ya se envió la citación a entrevista?)
 }
 
 // AlcanceCatalogo describe la vacante o grupo consultado.

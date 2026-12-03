@@ -17,6 +17,14 @@ type OfertaLaboral struct {
 }
 
 // Candidato representa a una persona postulada con sus datos y resultados de validacion.
+// ResumenCitacion es lo mínimo de la citación para mostrarlo en la tarjeta.
+type ResumenCitacion struct {
+	Estado     string     `json:"estado"`
+	InvitadaEn *time.Time `json:"invitada_en,omitempty"`
+	// Comunicada: el mensaje ya salió hacia la persona.
+	Comunicada bool `json:"comunicada"`
+}
+
 type Candidato struct {
 	AnalizadoEn    *time.Time `json:"analizado_en,omitempty"`
 	Indice         int        `json:"indice"`
@@ -66,6 +74,8 @@ type Candidato struct {
 	PostulacionID             string                   `json:"postulacion_id,omitempty"`
 	PersonaID                 string                   `json:"persona_id,omitempty"`
 	Visto                     bool                     `json:"visto"`
+	// Citacion resume el mensaje de citación a entrevista (nil si aún no se crea).
+	Citacion *ResumenCitacion `json:"citacion,omitempty"`
 	OfertaID                  string                   `json:"oferta_id,omitempty"`
 	OfertaTitulo              string                   `json:"oferta_titulo,omitempty"`
 	Origen                    string                   `json:"origen,omitempty"`

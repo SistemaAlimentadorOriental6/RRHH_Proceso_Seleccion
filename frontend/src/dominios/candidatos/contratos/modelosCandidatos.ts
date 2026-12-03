@@ -190,6 +190,8 @@ export interface CandidatoApi {
   persona_id?: string;
   /** Marca del usuario actual: ya revisó a esta persona. */
   visto?: boolean;
+  /** Citación a entrevista por WhatsApp (ausente si aún no se crea). */
+  citacion?: { estado: string; invitada_en?: string; comunicada: boolean };
   oferta_id?: string;
   oferta_titulo?: string;
   origen?: 'computrabajo' | 'correo' | 'carpeta';
@@ -298,6 +300,7 @@ export interface CandidatoEnVivo {
 }
 
 export type FiltroVisto = 'todos' | 'no_vistos' | 'vistos';
+export type FiltroComunicado = 'todos' | 'comunicados' | 'sin_comunicar';
 
 export interface ConsultaCandidatosParams {
   filtro?: FiltroCandidatos;
@@ -308,6 +311,7 @@ export interface ConsultaCandidatosParams {
   offset?: number;
   incluir_cv?: boolean;
   visto?: FiltroVisto;
+  comunicado?: FiltroComunicado;
 }
 
 export interface PaginaCandidatosRespuesta {

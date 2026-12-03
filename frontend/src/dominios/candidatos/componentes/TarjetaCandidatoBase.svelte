@@ -10,6 +10,7 @@
     File02Icon,
     Mail01Icon,
     MailOpen01Icon,
+    WhatsappIcon,
   } from "@hugeicons/core-free-icons";
   import {
     ETIQUETA_ETAPA,
@@ -83,6 +84,16 @@
   const textoSintesis = $derived(ia?.por_que_es_el_hombre || ia?.dictamen || "");
   const visto = $derived(Boolean(candidato.resultado?.visto));
   const puedeMarcar = $derived(Boolean(alAlternarVisto && candidato.resultado?.persona_id));
+  const citacion = $derived(candidato.resultado?.citacion ?? null);
+  const ETIQUETA_CITACION: Record<string, string> = {
+    invitada: "Citación enviada",
+    confirmada: "Confirmó asistencia",
+    rechazada: "No asistirá",
+    esperando_opcion: "Reagendando",
+    sin_disponibilidad: "Sin fechas para reagendar",
+    pendiente_envio: "Citación por enviar",
+    error_envio: "Falló el envío de la citación",
+  };
   const porCorreo = $derived(
     candidato.origen === "correo" || candidato.urlDetalle.startsWith("correo:"),
   );
@@ -279,6 +290,17 @@
     {/key}
   {/if}
 
+  {#if citacion}
+    <span
+      class="pildora-citacion"
+      class:enviada={citacion.comunicada}
+      title={citacion.invitada_en ? `Enviada el ${new Date(citacion.invitada_en).toLocaleString("es-CO")}` : "Aún no se ha enviado"}
+    >
+      <HugeiconsIcon icon={WhatsappIcon} size={12} strokeWidth={2.2} />
+      {ETIQUETA_CITACION[citacion.estado] ?? citacion.estado}
+    </span>
+  {/if}
+
   {#if mostrarSintesisIa && textoSintesis}
     <div class="sintesis-ia">
       <span class="etiqueta-sintesis">Síntesis IA</span>
@@ -378,6 +400,24 @@
   }
 
   .boton-visto.activo {
+    background: rgba(var(--vs-primary-raw), 0.14);
+    color: var(--color-primario);
+  }
+
+  .pildora-citacion {
+    align-self: flex-start;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(245, 158, 11, 0.14);
+    color: #b9700a;
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+
+  .pildora-citacion.enviada {
     background: rgba(var(--vs-primary-raw), 0.14);
     color: var(--color-primario);
   }

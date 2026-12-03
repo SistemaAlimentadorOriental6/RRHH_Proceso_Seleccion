@@ -546,10 +546,22 @@ func (a *Almacen) paginarPostulacionesAlcance(
 		vistas = v
 	}
 
+	citaciones, err := a.citacionesPorPostulacion(ctx)
+	if err != nil {
+		log.Printf("[!] No se pudo leer el estado de las citaciones: %v", err)
+	}
+	citacionDe := func(c cabeceraPostulacion) *modelos.ResumenCitacion {
+		return citacionDePersona(citaciones, c)
+	}
+
 	busqueda := normalizarTextoBusqueda(consulta.Busqueda)
 	filtro := strings.TrimSpace(strings.ToLower(consulta.Filtro))
 	filtradas := make([]cabeceraPostulacion, 0, len(todas))
 	for _, c := range todas {
+		if ci := citacionDe(c); (consulta.Comunicado == "comunicados" && (ci == nil || !ci.Comunicada)) ||
+			(consulta.Comunicado == "sin_comunicar" && ci != nil && ci.Comunicada) {
+			continue
+		}
 		if (consulta.Visto == "no_vistos" && vistas[string(c.personaID)]) ||
 			(consulta.Visto == "vistos" && !vistas[string(c.personaID)]) {
 			continue
@@ -599,6 +611,7 @@ func (a *Almacen) paginarPostulacionesAlcance(
 			if c, ok := porID[idTexto(p.postulacionID)]; ok {
 				c.AnalizadoEn = p.analizadoEn
 				c.Visto = vistas[string(p.personaID)]
+				c.Citacion = citacionDe(p)
 				items = append(items, c)
 			}
 		}

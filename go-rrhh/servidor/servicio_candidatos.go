@@ -50,6 +50,13 @@ func normalizarConsultaCandidatos(c modelos.ConsultaCandidatos) (modelos.Consult
 		return c, fmt.Errorf("%w: visto inválido %q", ErrParametro, c.Visto)
 	}
 
+	c.Comunicado = strings.ToLower(strings.TrimSpace(c.Comunicado))
+	switch c.Comunicado {
+	case "", "todos", "comunicados", "sin_comunicar":
+	default:
+		return c, fmt.Errorf("%w: comunicado inválido %q", ErrParametro, c.Comunicado)
+	}
+
 	c.Orden = strings.ToLower(strings.TrimSpace(c.Orden))
 	switch c.Orden {
 	case "", "defecto", "reciente":
